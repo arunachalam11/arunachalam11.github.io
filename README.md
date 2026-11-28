@@ -1,4 +1,3 @@
-# arunachalam11.github.io
 # NEET PG Prep — Personalized Admin Web Studio
 
 A zero-build, responsive admin web portal that connects directly to your Supabase project and works smoothly on **laptop, tablet, and mobile**.
