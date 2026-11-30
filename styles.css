@@ -500,6 +500,59 @@ tbody tr:last-child td { border-bottom: none; }
 }
 .dropzone.dragover { border-color: var(--primary); background: var(--primary-soft); }
 
+/* Revision Day Plans */
+.day-list-scroll {
+  max-height: 640px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 4px;
+}
+.day-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.day-row:hover { border-color: var(--primary); }
+.day-row.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.day-num-pill {
+  min-width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+.day-row.active .day-num-pill {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+.mcq-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+  padding: 14px;
+}
+
 /* Modal */
 .modal-overlay {
   position: fixed;
@@ -579,6 +632,62 @@ tbody tr:last-child td { border-bottom: none; }
   z-index: 35;
 }
 
+/* Student Verifications Queue */
+.verification-card-grid {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.verification-thumb-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+  min-height: 150px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+}
+.verification-thumb-img {
+  width: 100%;
+  max-height: 180px;
+  object-fit: cover;
+  border-radius: 8px;
+  cursor: zoom-in;
+  border: 1px solid var(--border);
+}
+.verification-meta-box {
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+.verification-ocr-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--info-soft);
+  border: 1px solid var(--border);
+}
+.verification-zoom-frame {
+  background: #0b1312;
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  max-height: 62vh;
+  overflow: auto;
+}
+.verification-zoom-img {
+  max-width: 100%;
+  max-height: 58vh;
+  object-fit: contain;
+  border-radius: 6px;
+}
+
 /* Tablet & Mobile Breakpoints */
 @media (max-width: 1024px) {
   .split-pane { grid-template-columns: 1fr; }
@@ -601,4 +710,5 @@ tbody tr:last-child td { border-bottom: none; }
   .topbar { padding: 12px 14px; }
   .workspace { padding: 14px 12px 44px; }
   .grid-2, .grid-3 { grid-template-columns: 1fr; }
+  .verification-card-grid { grid-template-columns: 1fr; }
 }
