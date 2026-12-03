@@ -17,6 +17,90 @@
     sticky: { sourceType: 'pyq', exam: 'upsc_cms', examYear: String(new Date().getFullYear()), examSession: '', subjectId: '', chapterId: '', lessonId: '', nextQNo: '' },
   };
 
+  const STATUS_PRIORITY = { live: 0, reviewed: 1, draft: 2, retired: 3 };
+
+  function normalizeDupText(text) {
+    return String(text || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function buildDupKey(q, mode = 'stem_and_options') {
+    const stemNorm = normalizeDupText(q.stem);
+    if (!stemNorm) return '';
+    if (mode === 'stem_only') return stemNorm;
+    return [
+      stemNorm,
+      normalizeDupText(q.option_a),
+      normalizeDupText(q.option_b),
+      normalizeDupText(q.option_c),
+      normalizeDupText(q.option_d),
+    ].join('|');
+  }
+
+  function rankQuestionKeep(a, b) {
+    const pa = STATUS_PRIORITY[a.status] ?? 4;
+    const pb = STATUS_PRIORITY[b.status] ?? 4;
+    if (pa !== pb) return pa - pb;
+    const la = a.lesson_id ? 1 : 0;
+    const lb = b.lesson_id ? 1 : 0;
+    if (la !== lb) return lb - la;
+    const ia = (a.image_url || '').trim() ? 1 : 0;
+    const ib = (b.image_url || '').trim() ? 1 : 0;
+    if (ia !== ib) return ib - ia;
+    const ea = (a.explanation || '').trim().length;
+    const eb = (b.explanation || '').trim().length;
+    if (ea !== eb) return eb - ea;
+    const ya = a.exam_year ? 1 : 0;
+    const yb = b.exam_year ? 1 : 0;
+    if (ya !== yb) return yb - ya;
+    return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+  }
+
+  async function fetchAllQuestionsForDedup() {
+    const sb = App.ensureClient();
+    const pageSize = 1000;
+    const all = [];
+    for (let from = 0; ; from += pageSize) {
+      const { data, error } = await sb
+        .from('questions')
+        .select('id, stem, option_a, option_b, option_c, option_d, correct_option, explanation, status, source_type, exam, exam_year, exam_question_no, subject_id, chapter_id, lesson_id, image_url, created_at')
+        .order('created_at', { ascending: true })
+        .range(from, from + pageSize - 1);
+      if (error) throw error;
+      const rows = data || [];
+      all.push(...rows);
+      if (rows.length < pageSize) break;
+    }
+    return all;
+  }
+
+  function groupDuplicateQuestions(rows, mode = 'stem_and_options') {
+    const buckets = new Map();
+    rows.forEach((q) => {
+      const key = buildDupKey(q, mode);
+      if (!key) return;
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(q);
+    });
+    const groups = [];
+    buckets.forEach((items, key) => {
+      if (items.length > 1) {
+        const sorted = [...items].sort(rankQuestionKeep);
+        groups.push({
+          key,
+          keepId: sorted[0].id,
+          items: sorted,
+          removeIds: new Set(sorted.slice(1).map((x) => x.id)),
+        });
+      }
+    });
+    groups.sort((a, b) => b.items.length - a.items.length);
+    return groups;
+  }
+
   async function fetchQuestions() {
     const sb = App.ensureClient();
     let q = sb.from('questions').select('*').order('created_at', { ascending: false }).limit(250);
@@ -111,16 +195,326 @@
     ]);
   }
 
+  function openDuplicateCleanerModal(onCleaned) {
+    let matchMode = 'stem_and_options';
+    let includeRetired = false;
+    let allQuestions = [];
+    let groups = [];
+    let isBusy = false;
+
+    const subjectById = new Map(App.taxonomy.subjects.map((s) => [s.id, s]));
+    const modeSelect = el('select', {}, [
+      el('option', { value: 'stem_and_options', text: 'Exact Normalized Stem + Options (Safest)' }),
+      el('option', { value: 'stem_only', text: 'Same Normalized Stem (Catches minor option edits)' }),
+    ]);
+    const retiredToggle = el('input', { type: 'checkbox', checked: false });
+    const summaryBox = el('div', { class: 'stack-sm' });
+    const groupsContainer = el('div', { class: 'stack-md' });
+    const rescanBtn = el('button', { type: 'button', class: 'btn btn-outline', text: '🔄 Rescan' });
+    const retireBtn = el('button', { type: 'button', class: 'btn btn-outline', text: 'Retire Selected', disabled: true });
+    const deleteBtn = el('button', { type: 'button', class: 'btn btn-danger', text: '🧹 Eliminate Duplicates', disabled: true });
+
+    function selectedCount() {
+      return groups.reduce((acc, g) => acc + g.removeIds.size, 0);
+    }
+
+    function updateActionButtons() {
+      const n = selectedCount();
+      const disabled = isBusy || n === 0;
+      retireBtn.disabled = disabled;
+      deleteBtn.disabled = disabled;
+      rescanBtn.disabled = isBusy;
+      deleteBtn.textContent = n > 0 ? `🧹 Eliminate ${n} Duplicate${n === 1 ? '' : 's'}` : '🧹 Eliminate Duplicates';
+      retireBtn.textContent = n > 0 ? `Retire ${n} Instead` : 'Retire Selected';
+    }
+
+    function formatMeta(q) {
+      const subj = subjectById.get(q.subject_id);
+      return [
+        (q.source_type || 'original').toUpperCase(),
+        q.exam ? `${q.exam.toUpperCase()} ${q.exam_year || ''}`.trim() : null,
+        q.exam_question_no ? `#${q.exam_question_no}` : null,
+        subj ? subj.name : null,
+        `Ans: ${q.correct_option || '?'}`,
+        q.lesson_id ? 'In Lesson' : null,
+        (q.image_url || '').trim() ? 'Has Image' : null,
+        q.created_at ? `Added ${String(q.created_at).slice(0, 10)}` : null,
+      ].filter(Boolean).join(' · ');
+    }
+
+    function renderGroups() {
+      App.clear(summaryBox);
+      App.clear(groupsContainer);
+
+      const pool = includeRetired ? allQuestions : allQuestions.filter((q) => q.status !== 'retired');
+      groups = groupDuplicateQuestions(pool, matchMode);
+      const dupTotal = selectedCount();
+
+      if (allQuestions.length === 0) {
+        summaryBox.appendChild(el('div', { class: 'alert alert-warning', text: 'Question bank is empty.' }));
+        updateActionButtons();
+        return;
+      }
+
+      if (groups.length === 0) {
+        summaryBox.appendChild(el('div', {
+          class: 'alert alert-success',
+          text: `Scanned ${pool.length} question(s) across the entire bank — 0 duplicates found!`,
+        }));
+        updateActionButtons();
+        return;
+      }
+
+      summaryBox.appendChild(el('div', {
+        class: 'alert alert-warning',
+        text: `Scanned ${pool.length} question(s): found ${groups.length} duplicate group(s) with ${dupTotal} extra copy(ies) marked for elimination. The best copy (live / richest metadata / oldest) is marked KEEP.`,
+      }));
+
+      const displayLimit = 60;
+      if (groups.length > displayLimit) {
+        groupsContainer.appendChild(el('div', {
+          class: 'muted xs',
+          text: `Showing first ${displayLimit} of ${groups.length} duplicate groups below. "Eliminate" applies to all ${dupTotal} selected copies across all groups.`,
+        }));
+      }
+
+      groups.slice(0, displayLimit).forEach((grp, gIdx) => {
+        const card = el('div', { class: 'mcq-card stack-sm' }, [
+          el('div', { class: 'row-between' }, [
+            el('strong', { text: `Group #${gIdx + 1} · ${grp.items.length} copies` }),
+            el('span', { class: 'badge badge-danger', text: `${grp.removeIds.size} to remove` }),
+          ]),
+          el('div', { class: 'stem-cell', text: grp.items[0].stem || '' }),
+        ]);
+
+        grp.items.forEach((item) => {
+          const isKeep = item.id === grp.keepId;
+          const isChecked = grp.removeIds.has(item.id);
+          const toggleCb = el('input', {
+            type: 'checkbox',
+            checked: isChecked,
+            disabled: isKeep,
+            onchange: () => {
+              if (toggleCb.checked) grp.removeIds.add(item.id);
+              else grp.removeIds.delete(item.id);
+              updateActionButtons();
+            },
+          });
+
+          const makeKeepBtn = isKeep
+            ? null
+            : el('button', {
+                type: 'button',
+                class: 'btn btn-ghost btn-sm',
+                text: 'Keep This Copy',
+                onclick: () => {
+                  const prevKeep = grp.keepId;
+                  grp.keepId = item.id;
+                  grp.removeIds.delete(item.id);
+                  grp.removeIds.add(prevKeep);
+                  renderGroups();
+                },
+              });
+
+          card.appendChild(el('div', {
+            class: 'row-between',
+            style: {
+              padding: '8px 10px',
+              borderRadius: '8px',
+              border: '1px solid var(--border)',
+              background: isKeep ? 'var(--success-soft)' : 'var(--surface)',
+            },
+          }, [
+            el('label', { class: 'checkbox-row', style: { flex: '1', minWidth: '220px' } }, [
+              toggleCb,
+              el('div', { class: 'stack-xs' }, [
+                el('div', { class: 'row' }, [
+                  el('span', { class: `badge ${isKeep ? 'badge-live' : 'badge-danger'}`, text: isKeep ? 'KEEP' : 'REMOVE' }),
+                  el('span', { class: `badge badge-${item.status || 'draft'}`, text: item.status || 'draft' }),
+                ]),
+                el('div', { class: 'muted xs', text: formatMeta(item) }),
+                matchMode === 'stem_only'
+                  ? el('div', { class: 'muted xs', text: `A: ${item.option_a} | B: ${item.option_b} | C: ${item.option_c} | D: ${item.option_d}` })
+                  : null,
+              ]),
+            ]),
+            makeKeepBtn,
+          ]));
+        });
+
+        groupsContainer.appendChild(card);
+      });
+
+      updateActionButtons();
+    }
+
+    async function runScan() {
+      isBusy = true;
+      updateActionButtons();
+      App.clear(summaryBox);
+      App.clear(groupsContainer);
+      summaryBox.appendChild(el('div', { class: 'muted', text: 'Scanning full question bank for duplicates...' }));
+      try {
+        allQuestions = await fetchAllQuestionsForDedup();
+        isBusy = false;
+        renderGroups();
+      } catch (err) {
+        isBusy = false;
+        App.clear(summaryBox);
+        summaryBox.appendChild(el('div', { class: 'alert alert-danger', text: err.message || 'Scan failed.' }));
+        updateActionButtons();
+      }
+    }
+
+    async function executeElimination(retireOnly) {
+      const mappings = groups
+        .map((g) => ({ keep_id: g.keepId, remove_ids: Array.from(g.removeIds) }))
+        .filter((m) => m.remove_ids.length > 0);
+      const removeIds = mappings.flatMap((m) => m.remove_ids);
+      if (!removeIds.length) return;
+
+      const confirmMsg = retireOnly
+        ? `Mark ${removeIds.length} duplicate question(s) as Retired (hidden from students)?`
+        : `Permanently eliminate ${removeIds.length} duplicate question(s) while keeping the best copy of each?\n\nAny student bookmarks/attempts will be preserved on the kept copy when the SQL deduplication RPC is installed (or FK-linked copies safely retired).`;
+      if (!window.confirm(confirmMsg)) return;
+
+      isBusy = true;
+      updateActionButtons();
+      const sb = App.ensureClient();
+      try {
+        if (retireOnly) {
+          for (let i = 0; i < removeIds.length; i += 100) {
+            const chunk = removeIds.slice(i, i + 100);
+            const { error } = await sb.from('questions').update({
+              status: 'retired',
+              reviewed_by: App.user.id,
+              reviewed_at: new Date().toISOString(),
+            }).in('id', chunk);
+            if (error) throw error;
+          }
+          App.toast(`Retired ${removeIds.length} duplicate question(s).`, 'success');
+        } else {
+          let usedRpc = false;
+          try {
+            const { data: rpcData, error: rpcErr } = await sb.rpc('admin_deduplicate_questions', {
+              p_dry_run: false,
+              p_match_mode: matchMode,
+              p_mappings: mappings,
+              p_retire_on_fk_error: true,
+            });
+            if (!rpcErr && rpcData) {
+              usedRpc = true;
+              const delN = rpcData.deleted_count || 0;
+              const retN = rpcData.retired_count || 0;
+              const refN = rpcData.reassigned_refs || 0;
+              App.toast(
+                `Eliminated ${delN} duplicate(s)${retN ? `, retired ${retN} FK-locked` : ''}${refN ? ` (migrated ${refN} refs)` : ''}.`,
+                'success',
+              );
+            } else if (rpcErr && !/admin_deduplicate_questions|42883|PGRST202/i.test(rpcErr.message || rpcErr.code || '')) {
+              throw rpcErr;
+            }
+          } catch (rpcCatch) {
+            if (!/admin_deduplicate_questions|42883|PGRST202|404/i.test(rpcCatch.message || rpcCatch.code || '')) {
+              throw rpcCatch;
+            }
+          }
+
+          if (!usedRpc) {
+            let deletedCount = 0;
+            let retiredCount = 0;
+            for (let i = 0; i < removeIds.length; i += 50) {
+              const chunk = removeIds.slice(i, i + 50);
+              const { error } = await sb.from('questions').delete().in('id', chunk);
+              if (!error) {
+                deletedCount += chunk.length;
+              } else {
+                // Row-by-row fallback so FK-protected rows retire cleanly instead of blocking all deletions
+                for (const id of chunk) {
+                  const rowRes = await sb.from('questions').delete().eq('id', id);
+                  if (!rowRes.error) {
+                    deletedCount += 1;
+                  } else {
+                    const retRes = await sb.from('questions').update({ status: 'retired' }).eq('id', id);
+                    if (!retRes.error) retiredCount += 1;
+                  }
+                }
+              }
+            }
+            App.toast(
+              `Eliminated ${deletedCount} duplicate(s)${retiredCount ? `, retired ${retiredCount} linked to student history` : ''}.`,
+              'success',
+            );
+          }
+        }
+        await runScan();
+        if (onCleaned) await onCleaned();
+      } catch (err) {
+        App.toast(err.message || 'Duplicate cleanup failed.', 'error');
+      } finally {
+        isBusy = false;
+        updateActionButtons();
+      }
+    }
+
+    modeSelect.addEventListener('change', () => {
+      matchMode = modeSelect.value;
+      renderGroups();
+    });
+    retiredToggle.addEventListener('change', () => {
+      includeRetired = retiredToggle.checked;
+      renderGroups();
+    });
+    rescanBtn.addEventListener('click', runScan);
+    retireBtn.addEventListener('click', () => executeElimination(true));
+    deleteBtn.addEventListener('click', () => executeElimination(false));
+
+    const body = el('div', { class: 'stack-md' }, [
+      el('div', { class: 'grid-2' }, [
+        el('label', { class: 'field' }, [el('span', { text: 'Duplicate Match Rule' }), modeSelect]),
+        el('label', { class: 'checkbox-row', style: { alignSelf: 'end' } }, [
+          retiredToggle,
+          el('span', { text: 'Include already Retired questions' }),
+        ]),
+      ]),
+      summaryBox,
+      groupsContainer,
+    ]);
+
+    App.openModal('Find & Eliminate Duplicate Questions', body, [
+      el('button', { class: 'btn btn-outline', type: 'button', text: 'Close', onclick: App.closeModal }),
+      rescanBtn,
+      retireBtn,
+      deleteBtn,
+    ]);
+
+    runScan();
+  }
+
   function openCsvImportModal(onImported) {
     let parsedValid = [];
+    let existingSignatures = new Set();
+    let existingStemsLoaded = false;
+
     const statusSelect = el('select', {}, [
       el('option', { value: 'draft', text: 'Import as Draft (review before publishing)' }),
       el('option', { value: 'live', text: 'Import directly as Live' }),
     ]);
+    const skipDuplicatesCb = el('input', { type: 'checkbox', checked: true });
     const fileInput = el('input', { type: 'file', accept: '.csv,text/csv', class: 'hidden' });
     const pasteArea = el('textarea', { placeholder: 'Or paste CSV text directly here (header row + data rows)...' });
     const previewBox = el('div', { class: 'stack-sm' });
     const importBtn = el('button', { class: 'btn btn-primary', type: 'button', text: 'Import Valid Rows', disabled: true });
+
+    fetchAllQuestionsForDedup()
+      .then((all) => {
+        existingSignatures = new Set(
+          all.filter((q) => q.status !== 'retired').map((q) => buildDupKey(q, 'stem_and_options')).filter(Boolean),
+        );
+        existingStemsLoaded = true;
+        if (pasteArea.value.trim()) validateCsv(pasteArea.value);
+      })
+      .catch(() => {});
 
     function validateCsv(text) {
       App.clear(previewBox);
@@ -139,6 +533,8 @@
       }
       const idx = Object.fromEntries(headers.map((h, i) => [h, i]));
       const subjBySlug = new Map(App.taxonomy.subjects.map((s) => [s.slug.toLowerCase(), s]));
+      const seenInCsv = new Set();
+      const skipDups = skipDuplicatesCb.checked;
       const rows = [];
 
       for (let i = 1; i < matrix.length; i++) {
@@ -189,7 +585,19 @@
         if (![1, 2, 3].includes(difficulty)) errs.push('difficulty must be 1, 2, or 3');
         if (imageUrl && !App.isSafeHttpUrl(imageUrl)) errs.push('image_url must start with https://');
 
-        const payload = errs.length === 0 ? {
+        const sig = buildDupKey({ stem, option_a: optionA, option_b: optionB, option_c: optionC, option_d: optionD }, 'stem_and_options');
+        let duplicateReason = '';
+        if (errs.length === 0 && sig) {
+          if (existingStemsLoaded && existingSignatures.has(sig)) {
+            duplicateReason = 'Already in Question Bank';
+          } else if (seenInCsv.has(sig)) {
+            duplicateReason = 'Duplicate in CSV';
+          }
+          seenInCsv.add(sig);
+        }
+
+        const isSkippedDuplicate = Boolean(duplicateReason && skipDups);
+        const payload = (errs.length === 0 && !isSkippedDuplicate) ? {
           subject_id: subj.id,
           chapter_id: chap ? chap.id : (lesson ? lesson.chapter_id : null),
           lesson_id: lesson ? lesson.id : null,
@@ -213,13 +621,14 @@
         } : null;
 
         if (payload) parsedValid.push(payload);
-        rows.push({ rowNum: i + 1, sourceType, exam, examYear, stem, errs });
+        rows.push({ rowNum: i + 1, sourceType, exam, examYear, stem, errs, duplicateReason, isSkippedDuplicate });
       }
 
       const errorCount = rows.filter((r) => r.errs.length > 0).length;
+      const dupSkippedCount = rows.filter((r) => r.isSkippedDuplicate).length;
       previewBox.appendChild(el('div', {
         class: `alert ${errorCount ? 'alert-warning' : 'alert-success'}`,
-        text: `Validated ${rows.length} rows: ${parsedValid.length} ready to import, ${errorCount} with errors.`,
+        text: `Validated ${rows.length} rows: ${parsedValid.length} ready to import${dupSkippedCount ? `, ${dupSkippedCount} duplicate(s) auto-skipped` : ''}, ${errorCount} with errors.`,
       }));
 
       const table = el('table', {}, [
@@ -235,7 +644,9 @@
           el('td', { class: 'stem-cell', text: r.stem.slice(0, 90) || '(empty)' }),
           el('td', {}, r.errs.length
             ? el('span', { class: 'badge badge-danger', text: r.errs.join('; ') })
-            : el('span', { class: 'badge badge-live', text: 'Valid' })),
+            : r.isSkippedDuplicate
+              ? el('span', { class: 'badge badge-draft', text: `Skipped (${r.duplicateReason})` })
+              : el('span', { class: 'badge badge-live', text: 'Valid' })),
         ]))),
       ]);
       previewBox.appendChild(el('div', { class: 'table-wrap' }, table));
@@ -262,6 +673,7 @@
     });
     pasteArea.addEventListener('input', () => validateCsv(pasteArea.value));
     statusSelect.addEventListener('change', () => { if (pasteArea.value.trim()) validateCsv(pasteArea.value); });
+    skipDuplicatesCb.addEventListener('change', () => { if (pasteArea.value.trim()) validateCsv(pasteArea.value); });
 
     const templateBtn = el('button', {
       class: 'btn btn-outline btn-sm',
@@ -309,6 +721,10 @@
         el('label', { class: 'field', style: { flex: '1', minWidth: '220px' } }, [el('span', { text: 'Initial Status' }), statusSelect]),
         templateBtn,
       ]),
+      el('label', { class: 'checkbox-row' }, [
+        skipDuplicatesCb,
+        el('span', { text: 'Auto-skip duplicates (already in Question Bank or repeated in CSV)' }),
+      ]),
       fileInput,
       dropzone,
       pasteArea,
@@ -332,7 +748,19 @@
 
     const subjectById = new Map(App.taxonomy.subjects.map((s) => [s.id, s]));
 
+    const refreshBankAfterClean = async () => {
+      state.selectedIds.clear();
+      await fetchQuestions();
+      renderQuestionList();
+    };
+
     // Topbar quick actions
+    topbarActions.appendChild(el('button', {
+      class: 'btn btn-outline',
+      type: 'button',
+      text: '🧹 Eliminate Duplicates',
+      onclick: () => openDuplicateCleanerModal(refreshBankAfterClean),
+    }));
     topbarActions.appendChild(el('button', {
       class: 'btn btn-outline',
       type: 'button',
@@ -553,6 +981,28 @@
       saveBtn.disabled = true;
       saveNextBtn.disabled = true;
       try {
+        if (!state.editingId) {
+          const stemNorm = normalizeDupText(stem);
+          const localDup = state.questions.find((q) => q.status !== 'retired' && normalizeDupText(q.stem) === stemNorm);
+          let dupMatch = localDup;
+          if (!dupMatch && stemNorm.length >= 12) {
+            const snippet = stem.trim().slice(0, 60).replace(/[%_]/g, '');
+            const sb = App.ensureClient();
+            const { data: candidates } = await sb
+              .from('questions')
+              .select('id, stem, status')
+              .neq('status', 'retired')
+              .ilike('stem', `%${snippet}%`)
+              .limit(10);
+            dupMatch = (candidates || []).find((q) => normalizeDupText(q.stem) === stemNorm) || null;
+          }
+          if (dupMatch) {
+            const proceed = window.confirm(
+              `Duplicate detected: an active (${dupMatch.status}) question with this exact stem already exists in the bank.\n\nSave anyway?`,
+            );
+            if (!proceed) return;
+          }
+        }
         await saveQuestionPayload(payload, state.editingId);
         // Save sticky metadata for lightning-fast batch entry
         state.sticky = {
@@ -824,7 +1274,15 @@
     }
 
     const bankCard = el('div', { class: 'card stack-md' }, [
-      el('h3', { class: 'card-title', text: 'Question Bank' }),
+      el('div', { class: 'row-between' }, [
+        el('h3', { class: 'card-title', text: 'Question Bank' }),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-outline btn-sm',
+          text: '🧹 Find & Eliminate Duplicates',
+          onclick: () => openDuplicateCleanerModal(refreshBankAfterClean),
+        }),
+      ]),
       el('div', { class: 'row' }, [fSource, fExam, fYear, fStatus]),
       fSearch,
       bulkBar,
