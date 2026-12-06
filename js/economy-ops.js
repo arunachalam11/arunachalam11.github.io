@@ -2,6 +2,21 @@
   const App = window.AdminApp;
   const el = (...a) => App.el(...a);
 
+  async function notifySeasonPush(sb, seasonName, action) {
+    if (!sb || !sb.functions) return;
+    try {
+      await sb.functions.invoke('send-push-notification', {
+        body: {
+          type: 'season_update',
+          season_name: seasonName || 'Arena Season',
+          action: action || 'updated',
+        },
+      });
+    } catch (_) {
+      // Non-blocking push dispatch
+    }
+  }
+
   const BADGE_CATEGORIES = ['streak', 'learning', 'pyq', 'revision', 'duels', 'habit', 'collection'];
   const BADGE_METRICS = [
     'lessons_completed', 'perfect_lessons', 'questions_answered', 'longest_streak',
@@ -9,59 +24,194 @@
     'duels_played', 'duels_won', 'goal_days', 'chests_opened', 'flashcards_collected',
   ];
 
-  // ==================== SEASONS ====================
+  const TOURNAMENT_ROUND_SPECS = [
+    { key: 'league', order: 1, title: 'League Stage', defaultDays: 7, mode: 'random_filtered', matchCount: 0 },
+    { key: 'super16', order: 2, title: 'Super 16', defaultDays: 4, mode: 'admin_curated', matchCount: 8 },
+    { key: 'quarters', order: 3, title: 'Quarterfinals', defaultDays: 4, mode: 'admin_curated', matchCount: 4 },
+    { key: 'semis', order: 4, title: 'Semifinals', defaultDays: 2, mode: 'admin_curated', matchCount: 2 },
+    { key: 'finals', order: 5, title: 'Grand Finals', defaultDays: 1, mode: 'admin_curated', matchCount: 1 },
+  ];
+
+  // ==================== SEASONS & 5-ROUND TOURNAMENTS ====================
   App.sections.seasons = async function renderSeasonsSection(workspace, topbarActions) {
     App.clear(workspace);
     App.clear(topbarActions);
-    workspace.appendChild(el('div', { class: 'card muted', text: 'Loading seasons...' }));
+    workspace.appendChild(el('div', { class: 'card muted', text: 'Loading seasons & tournament brackets...' }));
 
     const sb = App.ensureClient();
-    const [seasonsRes, rulesRes] = await Promise.all([
+    await App.loadTaxonomy();
+    const [seasonsRes, rulesRes, roundsRes, matchesRes, participantsRes] = await Promise.all([
       sb.from('seasons').select('*').order('starts_at', { ascending: false }),
       sb.from('season_reward_rules').select('*').order('rule_type', { ascending: true }).order('threshold', { ascending: true }),
+      sb.from('season_rounds').select('*').order('round_order', { ascending: true }),
+      sb.from('season_matches').select('*').order('match_number', { ascending: true }),
+      sb.from('season_participants').select('*').order('points', { ascending: false }),
     ]);
     if (seasonsRes.error) throw seasonsRes.error;
     const seasons = seasonsRes.data || [];
     const allRules = rulesRes.data || [];
+    const tournamentSchemaMissing = Boolean(roundsRes.error && /does not exist|schema cache/i.test(roundsRes.error.message || ''));
+    const allRounds = roundsRes.error ? [] : (roundsRes.data || []);
+    const allMatches = matchesRes.error ? [] : (matchesRes.data || []);
+    const allParticipants = participantsRes.error ? [] : (participantsRes.data || []);
     App.clear(workspace);
 
+    if (tournamentSchemaMissing) {
+      workspace.appendChild(el('div', {
+        class: 'alert alert-warning',
+        style: { marginBottom: '14px' },
+        text: 'Run supabase/yearwise_duels_username_and_tournaments.sql in Supabase SQL Editor to enable 5-round schedules, curated 10-question match brackets, trophy qualification, and seasonal leaderboard payouts.',
+      }));
+    }
+
+    const toLocalInput = (iso) => {
+      if (!iso) return '';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '';
+      const off = d.getTimezoneOffset();
+      return new Date(d.getTime() - off * 60000).toISOString().slice(0, 16);
+    };
+
     function openSeasonEditor(season) {
-      const nameIn = el('input', { type: 'text', value: season ? season.name : '', placeholder: 'Season 1: Monsoon Sprint' });
+      const nameIn = el('input', { type: 'text', value: season ? season.name : '', placeholder: 'Season 1: Monsoon Grand Prix' });
       const emojiIn = el('input', { type: 'text', value: season ? (season.emoji || '🏆') : '🏆' });
       const themeIn = el('input', { type: 'text', value: season ? (season.theme || '') : '', placeholder: 'emerald / gold' });
-      const descIn = el('textarea', { value: season ? (season.description || '') : '', placeholder: 'Season description...' });
-      const toLocal = (iso) => (iso ? new Date(iso).toISOString().slice(0, 16) : '');
-      const startsIn = el('input', { type: 'datetime-local', value: toLocal(season && season.starts_at) });
-      const endsIn = el('input', { type: 'datetime-local', value: toLocal(season && season.ends_at) });
+      const descIn = el('textarea', { value: season ? (season.description || '') : '', placeholder: '5-round tournament with League, Super 16, Quarters, Semis & Finals...' });
+
+      const defaultStartIso = season && season.starts_at ? season.starts_at : new Date().toISOString();
+      const startsIn = el('input', { type: 'datetime-local', value: toLocalInput(defaultStartIso) });
+
+      const durations = (season && season.round_durations) || {};
+      const dLeagueIn = el('input', { type: 'number', min: 1, value: String(durations.league ?? 7) });
+      const dSup16In = el('input', { type: 'number', min: 1, value: String(durations.super16 ?? 4) });
+      const dQfIn = el('input', { type: 'number', min: 1, value: String(durations.quarters ?? 4) });
+      const dSfIn = el('input', { type: 'number', min: 1, value: String(durations.semis ?? 2) });
+      const dFinalsIn = el('input', { type: 'number', min: 1, value: String(durations.finals ?? 1) });
+
+      const minTrophiesIn = el('input', { type: 'number', min: 0, value: String(season ? (season.min_trophies ?? 0) : 200) });
+      const entryFeeIn = el('input', { type: 'number', min: 0, value: String(season ? (season.entry_fee_inr ?? 0) : 0) });
+      const playSkuIn = el('input', { type: 'text', value: season ? (season.play_product_id || '') : '', placeholder: 'season_entry_99 (optional)' });
+      const prizePoolIn = el('input', { type: 'number', min: 0, value: String(season ? (season.prize_pool_inr ?? 0) : 5000) });
+
       const threshIn = el('input', { type: 'number', value: String(season ? (season.reset_threshold ?? 500) : 500) });
       const pctIn = el('input', { type: 'number', min: 0, max: 100, value: String(season ? (season.reset_percent ?? 50) : 50) });
+
+      const lf = (season && season.league_filter) || {};
+      const selectedSources = new Set(Array.isArray(lf.source_types) && lf.source_types.length ? lf.source_types : ['pyq', 'pyt', 'original']);
+      const selectedExams = new Set(Array.isArray(lf.exams) ? lf.exams : []);
+      const lfTagsIn = el('input', {
+        type: 'text',
+        value: Array.isArray(lf.tags) ? lf.tags.join('; ') : '',
+        placeholder: 'high-yield; clinical (blank = all tags)',
+      });
+      const lfSubjectsIn = el('input', {
+        type: 'text',
+        value: Array.isArray(lf.subject_slugs) ? lf.subject_slugs.join('; ') : '',
+        placeholder: 'anatomy; medicine (blank = all subjects)',
+      });
+
+      const sourceCheckboxes = ['pyq', 'pyt', 'original'].map((src) => {
+        const cb = el('input', { type: 'checkbox', checked: selectedSources.has(src) });
+        cb.addEventListener('change', () => {
+          if (cb.checked) selectedSources.add(src);
+          else selectedSources.delete(src);
+        });
+        return el('label', { class: 'checkbox-row' }, [cb, el('span', { text: src.toUpperCase() })]);
+      });
+
+      const examCheckboxes = ['neet_pg', 'inicet', 'upsc_cms'].map((ex) => {
+        const cb = el('input', { type: 'checkbox', checked: selectedExams.has(ex) });
+        cb.addEventListener('change', () => {
+          if (cb.checked) selectedExams.add(ex);
+          else selectedExams.delete(ex);
+        });
+        return el('label', { class: 'checkbox-row' }, [cb, el('span', { text: ex.toUpperCase().replace('_', ' ') })]);
+      });
 
       const saveBtn = el('button', {
         type: 'button',
         class: 'btn btn-primary',
-        text: season ? 'Update Season' : 'Create Season',
+        text: season ? 'Update Season & 5 Rounds' : 'Create 5-Round Season',
         onclick: async () => {
-          if (!nameIn.value.trim() || !startsIn.value || !endsIn.value) {
-            return App.toast('Name, Start date, and End date are required.', 'error');
+          if (!nameIn.value.trim() || !startsIn.value) {
+            return App.toast('Season Name and Start date are required.', 'error');
           }
-          const payload = {
+          const dLeague = Math.max(1, Number(dLeagueIn.value) || 7);
+          const dSup16 = Math.max(1, Number(dSup16In.value) || 4);
+          const dQf = Math.max(1, Number(dQfIn.value) || 4);
+          const dSf = Math.max(1, Number(dSfIn.value) || 2);
+          const dFinals = Math.max(1, Number(dFinalsIn.value) || 1);
+          const totalDays = dLeague + dSup16 + dQf + dSf + dFinals;
+
+          const startDate = new Date(startsIn.value);
+          const endDate = new Date(startDate.getTime() + totalDays * 86400000);
+          const leagueFilter = {
+            source_types: selectedSources.size ? Array.from(selectedSources) : ['pyq', 'pyt', 'original'],
+            exams: Array.from(selectedExams),
+            tags: lfTagsIn.value.split(/[;,]/).map((t) => t.trim()).filter(Boolean),
+            subject_slugs: lfSubjectsIn.value.split(/[;,]/).map((t) => t.trim().toLowerCase()).filter(Boolean),
+            questions_per_match: 10,
+          };
+
+          const basePayload = {
             name: nameIn.value.trim(),
             emoji: emojiIn.value.trim() || '🏆',
             theme: themeIn.value.trim() || null,
             description: descIn.value.trim() || null,
-            starts_at: new Date(startsIn.value).toISOString(),
-            ends_at: new Date(endsIn.value).toISOString(),
+            starts_at: startDate.toISOString(),
+            ends_at: endDate.toISOString(),
             reset_threshold: Math.max(0, Number(threshIn.value) || 0),
             reset_percent: Math.min(100, Math.max(0, Number(pctIn.value) || 0)),
           };
+
+          const fullPayload = {
+            ...basePayload,
+            min_trophies: Math.max(0, Number(minTrophiesIn.value) || 0),
+            entry_fee_inr: Math.max(0, Number(entryFeeIn.value) || 0),
+            play_product_id: playSkuIn.value.trim() || null,
+            prize_pool_inr: Math.max(0, Number(prizePoolIn.value) || 0),
+            tournament_mode: true,
+            league_filter: leagueFilter,
+            round_durations: {
+              league: dLeague,
+              super16: dSup16,
+              quarters: dQf,
+              semis: dSf,
+              finals: dFinals,
+            },
+          };
+
           saveBtn.disabled = true;
           try {
-            const res = season
-              ? await sb.from('seasons').update(payload).eq('id', season.id)
-              : await sb.from('seasons').insert([{ ...payload, status: 'upcoming' }]);
+            let res = season
+              ? await sb.from('seasons').update(fullPayload).eq('id', season.id).select().single()
+              : await sb.from('seasons').insert([{ ...fullPayload, status: 'upcoming' }]).select().single();
+
+            if (res.error && /column .* does not exist|schema cache/i.test(res.error.message || '')) {
+              res = season
+                ? await sb.from('seasons').update(basePayload).eq('id', season.id).select().single()
+                : await sb.from('seasons').insert([{ ...basePayload, status: 'upcoming' }]).select().single();
+            }
             if (res.error) throw res.error;
+
+            const savedSeason = res.data;
+            if (savedSeason && savedSeason.id && !tournamentSchemaMissing) {
+              const genRes = await sb.rpc('admin_generate_season_rounds', {
+                p_season_id: savedSeason.id,
+                p_league_days: dLeague,
+                p_super16_days: dSup16,
+                p_quarters_days: dQf,
+                p_semis_days: dSf,
+                p_finals_days: dFinals,
+              });
+              if (genRes.error) {
+                App.toast(`Season saved, but round generation noted: ${genRes.error.message}`, 'info');
+              }
+            }
+
+            await notifySeasonPush(sb, fullPayload.name, season ? 'updated' : 'created');
             App.closeModal();
-            App.toast(season ? 'Season updated!' : 'Season created!', 'success');
+            App.toast(season ? 'Season updated!' : '5-Round Season created!', 'success');
             await renderSeasonsSection(workspace, topbarActions);
           } catch (err) {
             App.toast(err.message || 'Season save failed.', 'error');
@@ -70,24 +220,451 @@
         },
       });
 
-      App.openModal(season ? `Edit Season — ${season.name}` : 'Create Season', el('div', { class: 'stack-sm' }, [
+      App.openModal(season ? `Edit Season — ${season.name}` : 'Create 5-Round Season Tournament', el('div', { class: 'stack-md' }, [
         el('div', { class: 'grid-3' }, [
-          el('label', { class: 'field' }, [el('span', { text: 'Name *' }), nameIn]),
+          el('label', { class: 'field' }, [el('span', { text: 'Season Name *' }), nameIn]),
           el('label', { class: 'field' }, [el('span', { text: 'Emoji' }), emojiIn]),
           el('label', { class: 'field' }, [el('span', { text: 'Theme' }), themeIn]),
         ]),
         el('label', { class: 'field' }, [el('span', { text: 'Description' }), descIn]),
-        el('div', { class: 'grid-2' }, [
+        el('div', { class: 'grid-4' }, [
           el('label', { class: 'field' }, [el('span', { text: 'Starts At *' }), startsIn]),
-          el('label', { class: 'field' }, [el('span', { text: 'Ends At *' }), endsIn]),
+          el('label', { class: 'field' }, [el('span', { text: 'Min Trophies to Qualify 🏆' }), minTrophiesIn]),
+          el('label', { class: 'field' }, [el('span', { text: 'Entry Fee (₹ INR)' }), entryFeeIn]),
+          el('label', { class: 'field' }, [el('span', { text: 'Prize Pool (₹ INR)' }), prizePoolIn]),
         ]),
-        el('div', { class: 'grid-2' }, [
-          el('label', { class: 'field' }, [el('span', { text: 'Reset Threshold (Trophies)' }), threshIn]),
-          el('label', { class: 'field' }, [el('span', { text: 'Reset Percent (0-100)' }), pctIn]),
+        el('div', { class: 'grid-3' }, [
+          el('label', { class: 'field' }, [el('span', { text: 'Play Billing SKU (if paid)' }), playSkuIn]),
+          el('label', { class: 'field' }, [el('span', { text: 'Trophy Reset Threshold' }), threshIn]),
+          el('label', { class: 'field' }, [el('span', { text: 'Reset Percent (0–100)' }), pctIn]),
+        ]),
+        el('div', { class: 'card stack-sm' }, [
+          el('strong', { text: '5-Round Durations (10 Questions / Match)' }),
+          el('div', { class: 'grid-4' }, [
+            el('label', { class: 'field' }, [el('span', { text: '1. League (days)' }), dLeagueIn]),
+            el('label', { class: 'field' }, [el('span', { text: '2. Super 16 (days)' }), dSup16In]),
+            el('label', { class: 'field' }, [el('span', { text: '3. Quarterfinals (days)' }), dQfIn]),
+            el('label', { class: 'field' }, [el('span', { text: '4. Semifinals (days)' }), dSfIn]),
+          ]),
+          el('div', { class: 'grid-2' }, [
+            el('label', { class: 'field' }, [el('span', { text: '5. Finals (days)' }), dFinalsIn]),
+            el('div', { class: 'hint', style: { alignSelf: 'end' }, text: 'Defaults: 7d League -> 4d Super 16 -> 4d Quarters -> 2d Semis -> 1d Finals. Match timings & 10 curated questions per KO match are configured in Rounds & Matches.' }),
+          ]),
+        ]),
+        el('div', { class: 'card stack-sm' }, [
+          el('strong', { text: 'League Round Random Question Filter (10 MCQs)' }),
+          el('div', { class: 'row' }, sourceCheckboxes),
+          el('div', { class: 'row' }, examCheckboxes),
+          el('div', { class: 'grid-2' }, [
+            el('label', { class: 'field' }, [el('span', { text: 'Subject Slugs (optional)' }), lfSubjectsIn]),
+            el('label', { class: 'field' }, [el('span', { text: 'Tags Filter (optional)' }), lfTagsIn]),
+          ]),
         ]),
       ]), [
         el('button', { type: 'button', class: 'btn btn-outline', text: 'Cancel', onclick: App.closeModal }),
         saveBtn,
+      ]);
+    }
+
+    function openQuestionPickerModal(currentIds, onPicked) {
+      const picked = new Set(Array.isArray(currentIds) ? currentIds : []);
+      const searchIn = el('input', { type: 'search', placeholder: 'Search question stem...' });
+      const tagIn = el('input', { type: 'search', placeholder: 'Search by tag (e.g. high-yield, 1st-year)...' });
+      const subjSel = el('select', {}, [
+        el('option', { value: '', text: 'All Subjects' }),
+        ...App.taxonomy.subjects.map((s) => el('option', { value: s.id, text: s.name })),
+      ]);
+      const srcSel = el('select', {}, [
+        el('option', { value: '', text: 'All Types' }),
+        el('option', { value: 'pyq', text: 'PYQ' }),
+        el('option', { value: 'pyt', text: 'PYT' }),
+        el('option', { value: 'original', text: 'Original' }),
+      ]);
+      const countBadge = el('span', { class: 'badge badge-info', text: `${picked.size} / 10 selected` });
+      const listBox = el('div', { class: 'picker-list-scroll' });
+      let pool = [];
+
+      function renderPickerRows() {
+        App.clear(listBox);
+        countBadge.textContent = `${picked.size} / 10 selected`;
+        const term = searchIn.value.trim().toLowerCase();
+        const tagTerm = tagIn.value.trim().toLowerCase().replace(/^#/, '');
+        const subjId = subjSel.value;
+        const src = srcSel.value;
+
+        const filtered = pool.filter((q) => {
+          if (subjId && q.subject_id !== subjId) return false;
+          if (src && q.source_type !== src) return false;
+          const qTags = Array.isArray(q.tags) ? q.tags.map((t) => String(t).toLowerCase()) : [];
+          if (tagTerm && !qTags.some((t) => t.includes(tagTerm))) return false;
+          if (term && !(q.stem || '').toLowerCase().includes(term) && !qTags.some((t) => t.includes(term))) return false;
+          return true;
+        });
+
+        if (!filtered.length) {
+          listBox.appendChild(el('div', { class: 'muted xs', text: 'No live questions match these filters.' }));
+          return;
+        }
+        filtered.slice(0, 120).forEach((q) => {
+          const isSelected = picked.has(q.id);
+          const cb = el('input', { type: 'checkbox', checked: isSelected });
+          cb.addEventListener('change', () => {
+            if (cb.checked) {
+              if (picked.size >= 10) {
+                cb.checked = false;
+                return App.toast('Each match uses exactly 10 questions. Uncheck one first.', 'error');
+              }
+              picked.add(q.id);
+            } else {
+              picked.delete(q.id);
+            }
+            countBadge.textContent = `${picked.size} / 10 selected`;
+          });
+          const qTagText = Array.isArray(q.tags) && q.tags.length ? q.tags.map((t) => `#${t}`).join(' ') : '';
+          listBox.appendChild(el('label', { class: 'mcq-card row', style: { cursor: 'pointer', alignItems: 'flex-start' } }, [
+            cb,
+            el('div', { class: 'stack-xs', style: { flex: '1' } }, [
+              el('div', { class: 'xs', text: (q.stem || '').slice(0, 160) }),
+              el('div', { class: 'muted xs', text: `${(q.source_type || 'original').toUpperCase()} ${q.exam || ''} ${qTagText}`.trim() }),
+            ]),
+          ]));
+        });
+      }
+
+      [searchIn, tagIn].forEach((inp) => inp.addEventListener('input', renderPickerRows));
+      [subjSel, srcSel].forEach((sel) => sel.addEventListener('change', renderPickerRows));
+
+      (async () => {
+        listBox.appendChild(el('div', { class: 'muted xs', text: 'Loading live questions...' }));
+        const { data, error } = await sb
+          .from('questions')
+          .select('id, stem, source_type, exam, exam_year, subject_id, tags')
+          .eq('status', 'live')
+          .order('created_at', { ascending: false })
+          .limit(600);
+        if (error) {
+          App.clear(listBox);
+          listBox.appendChild(el('div', { class: 'alert alert-danger', text: error.message }));
+          return;
+        }
+        pool = data || [];
+        renderPickerRows();
+      })();
+
+      App.openModal('Pick 10 Curated Match Questions', el('div', { class: 'stack-sm' }, [
+        el('div', { class: 'row-between' }, [
+          el('span', { class: 'muted xs', text: 'Search by stem or tag to assign exact 10 MCQs for this match.' }),
+          countBadge,
+        ]),
+        el('div', { class: 'grid-2' }, [searchIn, tagIn]),
+        el('div', { class: 'grid-2' }, [subjSel, srcSel]),
+        listBox,
+      ]), [
+        el('button', { type: 'button', class: 'btn btn-outline', text: 'Cancel', onclick: App.closeModal }),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-primary',
+          text: 'Confirm Questions',
+          onclick: () => {
+            onPicked(Array.from(picked));
+          },
+        }),
+      ]);
+    }
+
+    async function openTournamentBuilderModal(season, initialRoundKey = 'super16') {
+      let rounds = allRounds.filter((r) => r.season_id === season.id);
+      let matches = allMatches.filter((m) => m.season_id === season.id);
+      const participants = allParticipants.filter((p) => p.season_id === season.id);
+      const userIds = Array.from(new Set(participants.map((p) => p.user_id).filter(Boolean)));
+      const profileMap = new Map();
+      if (userIds.length) {
+        const { data: profs } = await sb.from('profiles').select('id, username, display_name, trophies').in('id', userIds);
+        (profs || []).forEach((p) => profileMap.set(p.id, p));
+      }
+
+      let activeRoundKey = initialRoundKey || 'super16';
+      const contentHost = el('div', { class: 'stack-md' });
+      const tabsBar = el('div', { class: 'tabs' });
+
+      function renderRoundTab() {
+        App.clear(tabsBar);
+        App.clear(contentHost);
+        TOURNAMENT_ROUND_SPECS.forEach((spec) => {
+          const r = rounds.find((x) => x.round_key === spec.key);
+          tabsBar.appendChild(el('button', {
+            type: 'button',
+            class: `tab-btn ${activeRoundKey === spec.key ? 'active' : ''}`,
+            text: `${spec.order}. ${spec.title} (${r ? r.duration_days : spec.defaultDays}d)`,
+            onclick: () => {
+              activeRoundKey = spec.key;
+              renderRoundTab();
+            },
+          }));
+        });
+
+        const roundRow = rounds.find((x) => x.round_key === activeRoundKey);
+        if (!roundRow) {
+          contentHost.appendChild(el('div', { class: 'stack-sm' }, [
+            el('div', { class: 'alert alert-warning', text: 'No round schedule generated for this season yet.' }),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-primary',
+              text: '⚡ Generate Default 5 Rounds (7d · 4d · 4d · 2d · 1d)',
+              onclick: async () => {
+                const { data, error } = await sb.rpc('admin_generate_season_rounds', { p_season_id: season.id });
+                if (error) return App.toast(error.message, 'error');
+                rounds = Array.isArray(data) ? data : [];
+                const mRes = await sb.from('season_matches').select('*').eq('season_id', season.id).order('match_number', { ascending: true });
+                matches = mRes.data || [];
+                App.toast('5 rounds & match slots generated!', 'success');
+                renderRoundTab();
+              },
+            }),
+          ]));
+          return;
+        }
+
+        const rStatusSel = el('select', {}, ['upcoming', 'active', 'completed'].map((st) => {
+          const opt = el('option', { value: st, text: st.toUpperCase() });
+          if (roundRow.status === st) opt.selected = true;
+          return opt;
+        }));
+        const rStartIn = el('input', { type: 'datetime-local', value: toLocalInput(roundRow.starts_at) });
+        const rEndIn = el('input', { type: 'datetime-local', value: toLocalInput(roundRow.ends_at) });
+        contentHost.appendChild(el('div', { class: 'card stack-sm' }, [
+          el('div', { class: 'row-between' }, [
+            el('strong', { text: `${roundRow.title} — ${roundRow.selection_mode === 'random_filtered' ? 'Random Filtered (10 MCQs)' : 'Admin-Curated Matches (10 MCQs each)'}` }),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-primary btn-sm',
+              text: 'Save Round Timing/Status',
+              onclick: async () => {
+                const { error } = await sb.from('season_rounds').update({
+                  status: rStatusSel.value,
+                  starts_at: rStartIn.value ? new Date(rStartIn.value).toISOString() : roundRow.starts_at,
+                  ends_at: rEndIn.value ? new Date(rEndIn.value).toISOString() : roundRow.ends_at,
+                  updated_at: new Date().toISOString(),
+                }).eq('id', roundRow.id);
+                if (error) return App.toast(error.message, 'error');
+                roundRow.status = rStatusSel.value;
+                App.toast(`${roundRow.title} updated!`, 'success');
+              },
+            }),
+          ]),
+          el('div', { class: 'grid-3' }, [
+            el('label', { class: 'field' }, [el('span', { text: 'Round Status' }), rStatusSel]),
+            el('label', { class: 'field' }, [el('span', { text: 'Starts At' }), rStartIn]),
+            el('label', { class: 'field' }, [el('span', { text: 'Ends At' }), rEndIn]),
+          ]),
+        ]));
+
+        if (activeRoundKey === 'league') {
+          const lf = season.league_filter || {};
+          contentHost.appendChild(el('div', { class: 'card stack-xs' }, [
+            el('strong', { text: 'League Random Matchmaking Filter (10 Questions / Duel)' }),
+            el('div', { class: 'muted xs', text: `Sources: ${(lf.source_types || ['pyq', 'pyt', 'original']).join(', ')} · Exams: ${(lf.exams && lf.exams.length) ? lf.exams.join(', ') : 'All'} · Subjects: ${(lf.subject_slugs && lf.subject_slugs.length) ? lf.subject_slugs.join(', ') : 'All'} · Tags: ${(lf.tags && lf.tags.length) ? lf.tags.join(', ') : 'All'}` }),
+            el('div', { class: 'hint', text: 'Edit these filters inside Season Edit modal anytime before or during League stage.' }),
+          ]));
+          return;
+        }
+
+        const roundMatches = matches.filter((m) => m.round_key === activeRoundKey);
+        if (!roundMatches.length) {
+          contentHost.appendChild(el('div', { class: 'muted xs', text: 'No knockout matches found for this round.' }));
+          return;
+        }
+
+        roundMatches.forEach((m) => {
+          let curatedIds = Array.isArray(m.question_ids) ? [...m.question_ids] : [];
+          const titleIn = el('input', { type: 'text', value: m.title || '' });
+          const startIn = el('input', { type: 'datetime-local', value: toLocalInput(m.scheduled_start || roundRow.starts_at) });
+          const endIn = el('input', { type: 'datetime-local', value: toLocalInput(m.scheduled_end || roundRow.ends_at) });
+          const statusSel = el('select', {}, ['scheduled', 'live', 'completed', 'bye'].map((st) => {
+            const opt = el('option', { value: st, text: st });
+            if (m.status === st) opt.selected = true;
+            return opt;
+          }));
+
+          const buildPlayerSelect = (selectedId) => {
+            const sel = el('select', {}, [el('option', { value: '', text: '— TBD Player —' })]);
+            participants.forEach((p) => {
+              const prof = profileMap.get(p.user_id);
+              const label = prof ? `@${prof.username} (${p.points} pts · 🏆${prof.trophies || 0})` : p.user_id;
+              const opt = el('option', { value: p.user_id, text: label });
+              if (p.user_id === selectedId) opt.selected = true;
+              sel.appendChild(opt);
+            });
+            return sel;
+          };
+          const p1Sel = buildPlayerSelect(m.player1_id);
+          const p2Sel = buildPlayerSelect(m.player2_id);
+          const qBadge = el('span', {
+            class: `badge ${curatedIds.length === 10 ? 'badge-live' : 'badge-warning'}`,
+            text: `${curatedIds.length}/10 Questions`,
+          });
+
+          const saveMatchBtn = el('button', {
+            type: 'button',
+            class: 'btn btn-primary btn-sm',
+            text: 'Save Match',
+            onclick: async () => {
+              const { data, error } = await sb.rpc('admin_save_season_match', {
+                p_season_id: season.id,
+                p_round_key: activeRoundKey,
+                p_match_number: m.match_number,
+                p_title: titleIn.value.trim() || m.title,
+                p_player1_id: p1Sel.value || null,
+                p_player2_id: p2Sel.value || null,
+                p_winner_id: m.winner_id || null,
+                p_scheduled_start: startIn.value ? new Date(startIn.value).toISOString() : null,
+                p_scheduled_end: endIn.value ? new Date(endIn.value).toISOString() : null,
+                p_question_ids: curatedIds,
+                p_status: statusSel.value,
+              });
+              if (error) return App.toast(error.message, 'error');
+              if (data) Object.assign(m, data);
+              App.toast(`${m.title} saved!`, 'success');
+            },
+          });
+
+          contentHost.appendChild(el('div', { class: 'mcq-card stack-sm' }, [
+            el('div', { class: 'row-between' }, [
+              el('div', { class: 'row' }, [
+                el('strong', { text: `Match #${m.match_number}` }),
+                qBadge,
+              ]),
+              el('div', { class: 'row' }, [
+                el('button', {
+                  type: 'button',
+                  class: 'btn btn-outline btn-sm',
+                  text: '📝 Pick 10 Questions',
+                  onclick: () => {
+                    const roundSnapshot = activeRoundKey;
+                    openQuestionPickerModal(curatedIds, async (newIds) => {
+                      const { data, error } = await sb.rpc('admin_save_season_match', {
+                        p_season_id: season.id,
+                        p_round_key: roundSnapshot,
+                        p_match_number: m.match_number,
+                        p_title: titleIn.value.trim() || m.title,
+                        p_player1_id: p1Sel.value || null,
+                        p_player2_id: p2Sel.value || null,
+                        p_winner_id: m.winner_id || null,
+                        p_scheduled_start: startIn.value ? new Date(startIn.value).toISOString() : null,
+                        p_scheduled_end: endIn.value ? new Date(endIn.value).toISOString() : null,
+                        p_question_ids: newIds,
+                        p_status: statusSel.value,
+                      });
+                      if (error) return App.toast(error.message, 'error');
+                      if (data) Object.assign(m, data);
+                      else m.question_ids = newIds;
+                      App.toast(`Saved ${newIds.length}/10 curated questions for ${m.title}!`, 'success');
+                      await openTournamentBuilderModal(season, roundSnapshot);
+                    });
+                  },
+                }),
+                saveMatchBtn,
+              ]),
+            ]),
+            el('div', { class: 'grid-2' }, [
+              el('label', { class: 'field' }, [el('span', { text: 'Match Title' }), titleIn]),
+              el('label', { class: 'field' }, [el('span', { text: 'Status' }), statusSel]),
+            ]),
+            el('div', { class: 'grid-2' }, [
+              el('label', { class: 'field' }, [el('span', { text: 'Player 1' }), p1Sel]),
+              el('label', { class: 'field' }, [el('span', { text: 'Player 2' }), p2Sel]),
+            ]),
+            el('div', { class: 'grid-2' }, [
+              el('label', { class: 'field' }, [el('span', { text: 'Scheduled Start' }), startIn]),
+              el('label', { class: 'field' }, [el('span', { text: 'Scheduled End' }), endIn]),
+            ]),
+          ]));
+        });
+      }
+
+      renderRoundTab();
+      App.openModal(`5-Round Tournament Builder — ${season.name}`, el('div', { class: 'stack-md' }, [tabsBar, contentHost]), [
+        el('button', {
+          type: 'button',
+          class: 'btn btn-outline',
+          text: 'Close',
+          onclick: async () => {
+            App.closeModal();
+            await renderSeasonsSection(workspace, topbarActions);
+          },
+        }),
+      ]);
+    }
+
+    async function openSeasonLeaderboardModal(season) {
+      const { data, error } = await sb.rpc('get_season_leaderboard', { p_season_id: season.id, p_limit: 50 });
+      if (error) return App.toast(error.message, 'error');
+      const rows = Array.isArray(data) ? data : [];
+
+      const body = el('div', { class: 'stack-md' }, [
+        el('div', {
+          class: 'alert alert-info',
+          text: `Prize Pool: ₹${season.prize_pool_inr || 0} · Min Qualifying Trophies: 🏆 ${season.min_trophies || 0}. Tip: For easy external payouts, use RazorpayX Payout Links, verified UPI transfers, or Amazon/Flipkart Gift Vouchers after post-win ID verification.`,
+        }),
+      ]);
+
+      if (!rows.length) {
+        body.appendChild(el('div', { class: 'card muted', text: 'No players have joined this season yet.' }));
+      } else {
+        body.appendChild(el('div', { class: 'table-wrap' }, el('table', {}, [
+          el('thead', {}, el('tr', {}, [
+            el('th', { text: 'Rank' }),
+            el('th', { text: 'Player & College' }),
+            el('th', { text: 'Pts / W-L' }),
+            el('th', { text: 'Round' }),
+            el('th', { text: 'Cash Prize (₹)' }),
+            el('th', { text: 'Payout' }),
+          ])),
+          el('tbody', {}, rows.map((r) => {
+            const prizeIn = el('input', { type: 'number', min: 0, value: String(r.prize_inr || 0), style: { width: '90px' } });
+            const statusSel = el('select', { style: { width: '115px' } }, ['none', 'pending', 'approved', 'paid'].map((st) => {
+              const opt = el('option', { value: st, text: st });
+              if ((r.payout_status || 'none') === st) opt.selected = true;
+              return opt;
+            }));
+            const refIn = el('input', { type: 'text', placeholder: 'UPI / Voucher Ref', style: { width: '130px' } });
+            return el('tr', {}, [
+              el('td', { text: `#${r.rank}` }),
+              el('td', {}, [
+                el('strong', { text: `@${r.username}` }),
+                el('div', { class: 'muted xs', text: r.medical_college || 'College not set' }),
+              ]),
+              el('td', { text: `${r.points} pts (${r.wins}W-${r.losses}L)` }),
+              el('td', { text: r.current_round || 'league' }),
+              el('td', {}, prizeIn),
+              el('td', {}, el('div', { class: 'row' }, [
+                statusSel,
+                refIn,
+                el('button', {
+                  type: 'button',
+                  class: 'btn btn-primary btn-sm',
+                  text: 'Save',
+                  onclick: async () => {
+                    const res = await sb.rpc('admin_award_season_payout', {
+                      p_season_id: season.id,
+                      p_user_id: r.user_id,
+                      p_prize_inr: Math.max(0, Number(prizeIn.value) || 0),
+                      p_payout_status: statusSel.value,
+                      p_payout_method: refIn.value.trim() ? 'UPI/Voucher' : null,
+                      p_payout_ref: refIn.value.trim() || null,
+                    });
+                    if (res.error) return App.toast(res.error.message, 'error');
+                    App.toast(`Updated payout for @${r.username}`, 'success');
+                  },
+                }),
+              ])),
+            ]);
+          })),
+        ])));
+      }
+
+      App.openModal(`Seasonal Leaderboard & Cash Prizes — ${season.name}`, body, [
+        el('button', { type: 'button', class: 'btn btn-outline', text: 'Close', onclick: App.closeModal }),
       ]);
     }
 
@@ -144,29 +721,50 @@
     topbarActions.appendChild(el('button', {
       type: 'button',
       class: 'btn btn-primary',
-      text: '＋ New Season',
+      text: '＋ New 5-Round Season',
       onclick: () => openSeasonEditor(null),
     }));
 
     if (!seasons.length) {
-      workspace.appendChild(el('div', { class: 'card muted', text: 'No seasons created yet. Click "+ New Season" to create one.' }));
+      workspace.appendChild(el('div', { class: 'card muted', text: 'No seasons created yet. Click "+ New 5-Round Season" to create one.' }));
       return;
     }
 
     const list = el('div', { class: 'stack-md' }, seasons.map((s) => {
       const rules = allRules.filter((r) => r.season_id === s.id);
+      const rounds = allRounds.filter((r) => r.season_id === s.id);
+      const participantsCount = allParticipants.filter((p) => p.season_id === s.id).length;
       const status = String(s.status || 'upcoming').toLowerCase();
+
+      const timelineNode = el('div', { class: 'round-timeline' }, TOURNAMENT_ROUND_SPECS.map((spec) => {
+        const rr = rounds.find((x) => x.round_key === spec.key);
+        const days = rr ? rr.duration_days : ((s.round_durations && s.round_durations[spec.key]) || spec.defaultDays);
+        const rStatus = rr ? rr.status : 'upcoming';
+        return el('div', { class: `round-step-card ${rStatus === 'active' ? 'active' : ''}` }, [
+          el('div', { class: 'row-between' }, [
+            el('strong', { class: 'xs', text: `${spec.order}. ${spec.title}` }),
+            el('span', { class: 'badge badge-neutral', text: `${days}d` }),
+          ]),
+          el('span', { class: 'muted xs', text: spec.mode === 'random_filtered' ? '10Q Random Filter' : `10Q Admin Curated` }),
+        ]);
+      }));
+
       return el('div', { class: 'card stack-md' }, [
         el('div', { class: 'row-between' }, [
-          el('div', {}, [
+          el('div', { class: 'stack-xs' }, [
             el('div', { class: 'row' }, [
               el('strong', { text: `${s.emoji || '🏆'} ${s.name}` }),
               el('span', { class: `badge ${status === 'active' ? 'badge-live' : status === 'ended' ? 'badge-retired' : 'badge-draft'}`, text: status }),
+              el('span', { class: 'badge badge-info', text: `Qualify: 🏆 ${s.min_trophies ?? 0}+` }),
+              el('span', { class: 'badge badge-neutral', text: (s.entry_fee_inr || 0) > 0 ? `Fee: ₹${s.entry_fee_inr}` : 'Free Entry' }),
+              (s.prize_pool_inr || 0) > 0 ? el('span', { class: 'badge badge-success', text: `Prize Pool: ₹${s.prize_pool_inr}` }) : null,
             ]),
-            el('div', { class: 'muted xs', text: `${s.starts_at ? new Date(s.starts_at).toLocaleString() : '—'} → ${s.ends_at ? new Date(s.ends_at).toLocaleString() : '—'} · Reset: >${s.reset_threshold ?? 500} kept at ${s.reset_percent ?? 50}%` }),
+            el('div', { class: 'muted xs', text: `${s.starts_at ? new Date(s.starts_at).toLocaleString() : '—'} → ${s.ends_at ? new Date(s.ends_at).toLocaleString() : '—'} · Joined: ${participantsCount} · Reset: >${s.reset_threshold ?? 500} kept at ${s.reset_percent ?? 50}%` }),
           ]),
           el('div', { class: 'row' }, [
             el('button', { type: 'button', class: 'btn btn-outline btn-sm', text: 'Edit', onclick: () => openSeasonEditor(s) }),
+            !tournamentSchemaMissing ? el('button', { type: 'button', class: 'btn btn-primary btn-sm', text: '🗓️ Rounds & Matches', onclick: () => openTournamentBuilderModal(s) }) : null,
+            !tournamentSchemaMissing ? el('button', { type: 'button', class: 'btn btn-ghost btn-sm', text: '🏅 Leaderboard & Prizes', onclick: () => openSeasonLeaderboardModal(s) }) : null,
             el('button', { type: 'button', class: 'btn btn-ghost btn-sm', text: '+ Rule', onclick: () => openAddRuleModal(s) }),
             status === 'upcoming' ? el('button', {
               type: 'button',
@@ -176,6 +774,7 @@
                 if (!window.confirm(`Start season "${s.name}" now?`)) return;
                 const { error } = await sb.rpc('admin_start_season', { p_season_id: s.id });
                 if (error) return App.toast(error.message, 'error');
+                await notifySeasonPush(sb, s.name, 'started');
                 App.toast('Season started!', 'success');
                 await renderSeasonsSection(workspace, topbarActions);
               },
@@ -188,12 +787,14 @@
                 if (!window.confirm(`End "${s.name}" and apply trophy resets/rewards?`)) return;
                 const { error } = await sb.rpc('admin_end_season', { p_season_id: s.id });
                 if (error) return App.toast(error.message, 'error');
+                await notifySeasonPush(sb, s.name, 'ended');
                 App.toast('Season ended & rewards queued!', 'success');
                 await renderSeasonsSection(workspace, topbarActions);
               },
             }) : null,
           ]),
         ]),
+        timelineNode,
         rules.length ? el('div', { class: 'table-wrap' }, el('table', {}, [
           el('thead', {}, el('tr', {}, [
             el('th', { text: 'Rule' }), el('th', { text: 'Threshold' }), el('th', { text: 'Gems' }), el('th', { text: 'Chest / Badge' }), el('th', { text: '' }),
@@ -215,11 +816,165 @@
               },
             })),
           ]))),
-        ])) : el('div', { class: 'muted xs', text: 'No reward rules attached yet.' }),
+        ])) : el('div', { class: 'muted xs', text: 'No extra trophy reset reward rules attached yet.' }),
       ]);
     }));
 
     workspace.appendChild(list);
+  };
+
+  async function renderSubscriptionPlansView(contentHost, onReload) {
+    const sb = App.ensureClient();
+    const { data, error } = await sb
+      .from('plus_plan_catalog')
+      .select('*')
+      .order('sort_order', { ascending: true });
+    if (error) throw error;
+
+    App.clear(contentHost);
+    const rows = data || [];
+
+    contentHost.appendChild(el('div', {
+      class: 'alert alert-info',
+      text: 'Prices set here update public.plus_plan_catalog immediately and appear in the Android Shop via get_shop_catalog(). If Google Play Billing SKUs are live in Play Console, keep Play Console base plan prices matched as well.',
+    }));
+
+    if (!rows.length) {
+      contentHost.appendChild(el('div', {
+        class: 'card muted',
+        text: 'No subscription plans found in plus_plan_catalog. Run supabase/monetization_billing_ads_events.sql or add a plan below.',
+      }));
+    } else {
+      rows.forEach((plan) => {
+        const priceIn = el('input', { type: 'number', min: 0, step: '1', value: String(plan.fallback_price_inr ?? 0) });
+        const titleIn = el('input', { type: 'text', value: plan.title || '' });
+        const subtitleIn = el('input', { type: 'text', value: plan.subtitle || '' });
+        const daysIn = el('input', { type: 'number', min: 1, step: '1', value: String(plan.duration_days ?? 30) });
+        const badgeIn = el('input', { type: 'text', value: plan.badge_text || '', placeholder: 'Optional (e.g. Popular)' });
+        const sortIn = el('input', { type: 'number', step: '1', value: String(plan.sort_order ?? 0) });
+        const prodIn = el('input', { type: 'text', value: plan.play_product_id || 'neetpg_plus' });
+        const activeCb = el('input', { type: 'checkbox', checked: plan.is_active !== false });
+
+        contentHost.appendChild(el('div', { class: 'card stack-sm' }, [
+          el('div', { class: 'row-between' }, [
+            el('div', { class: 'row' }, [
+              el('strong', { text: `${plan.title || plan.base_plan_id}` }),
+              el('span', { class: 'badge badge-draft mono', text: plan.base_plan_id }),
+              el('span', { class: `badge ${plan.is_active !== false ? 'badge-live' : 'badge-retired'}`, text: plan.is_active !== false ? 'Active' : 'Inactive' }),
+            ]),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-primary btn-sm',
+              text: 'Save Plan Price',
+              onclick: async () => {
+                const parsedPrice = Number(priceIn.value);
+                const parsedDays = Number(daysIn.value);
+                if (!titleIn.value.trim()) return App.toast('Title is required.', 'error');
+                if (Number.isNaN(parsedPrice) || parsedPrice < 0) return App.toast('Enter a valid non-negative INR price.', 'error');
+                if (Number.isNaN(parsedDays) || parsedDays <= 0) return App.toast('Duration days must be > 0.', 'error');
+
+                const { error: uErr } = await sb.from('plus_plan_catalog').update({
+                  title: titleIn.value.trim(),
+                  subtitle: subtitleIn.value.trim(),
+                  fallback_price_inr: Math.round(parsedPrice),
+                  duration_days: Math.round(parsedDays),
+                  badge_text: badgeIn.value.trim() || null,
+                  sort_order: Math.round(Number(sortIn.value) || 0),
+                  play_product_id: prodIn.value.trim() || 'neetpg_plus',
+                  is_active: activeCb.checked,
+                  updated_at: new Date().toISOString(),
+                }).eq('base_plan_id', plan.base_plan_id);
+                if (uErr) return App.toast(uErr.message, 'error');
+                App.toast(`Saved ${plan.base_plan_id} (₹${Math.round(parsedPrice)})`, 'success');
+                await onReload();
+              },
+            }),
+          ]),
+          el('div', { class: 'grid-3' }, [
+            el('label', { class: 'field' }, [el('span', { text: 'Price (₹ INR) *' }), priceIn]),
+            el('label', { class: 'field' }, [el('span', { text: 'Title *' }), titleIn]),
+            el('label', { class: 'field' }, [el('span', { text: 'Duration (Days) *' }), daysIn]),
+            el('label', { class: 'field' }, [el('span', { text: 'Subtitle' }), subtitleIn]),
+            el('label', { class: 'field' }, [el('span', { text: 'Badge Text' }), badgeIn]),
+            el('label', { class: 'field' }, [el('span', { text: 'Sort Order' }), sortIn]),
+            el('label', { class: 'field' }, [el('span', { text: 'Play Product ID' }), prodIn]),
+          ]),
+          el('label', { class: 'checkbox-row' }, [activeCb, el('span', { text: 'Active (visible in Android Shop)' })]),
+        ]));
+      });
+    }
+
+    // Add / Upsert new subscription plan card
+    const newIdIn = el('input', { type: 'text', placeholder: 'e.g. plus-2y' });
+    const newPriceIn = el('input', { type: 'number', min: 0, value: '1299' });
+    const newTitleIn = el('input', { type: 'text', placeholder: 'e.g. 2 Years' });
+    const newSubIn = el('input', { type: 'text', placeholder: 'Subtitle shown on plan card' });
+    const newDaysIn = el('input', { type: 'number', min: 1, value: '730' });
+    const newBadgeIn = el('input', { type: 'text', placeholder: 'e.g. Pro Value' });
+    const newSortIn = el('input', { type: 'number', value: String(rows.length + 1) });
+    const newProdIn = el('input', { type: 'text', value: 'neetpg_plus' });
+    const newActiveCb = el('input', { type: 'checkbox', checked: true });
+
+    contentHost.appendChild(el('div', { class: 'card stack-sm' }, [
+      el('h3', { class: 'card-title', text: '＋ Add / Upsert Subscription Plan' }),
+      el('div', { class: 'grid-3' }, [
+        el('label', { class: 'field' }, [el('span', { text: 'Base Plan ID *' }), newIdIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Price (₹ INR) *' }), newPriceIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Title *' }), newTitleIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Duration (Days) *' }), newDaysIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Subtitle' }), newSubIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Badge Text' }), newBadgeIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Sort Order' }), newSortIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Play Product ID' }), newProdIn]),
+      ]),
+      el('div', { class: 'row-between' }, [
+        el('label', { class: 'checkbox-row' }, [newActiveCb, el('span', { text: 'Active' })]),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-primary btn-sm',
+          text: 'Save New Plan',
+          onclick: async () => {
+            const basePlanId = newIdIn.value.trim();
+            const title = newTitleIn.value.trim();
+            const price = Number(newPriceIn.value);
+            const days = Number(newDaysIn.value);
+            if (!basePlanId || !title) return App.toast('Base Plan ID and Title are required.', 'error');
+            if (Number.isNaN(price) || price < 0) return App.toast('Enter a valid non-negative INR price.', 'error');
+            if (Number.isNaN(days) || days <= 0) return App.toast('Duration days must be > 0.', 'error');
+
+            const { error: upErr } = await sb.from('plus_plan_catalog').upsert([{
+              base_plan_id: basePlanId,
+              play_product_id: newProdIn.value.trim() || 'neetpg_plus',
+              title,
+              subtitle: newSubIn.value.trim(),
+              duration_days: Math.round(days),
+              fallback_price_inr: Math.round(price),
+              badge_text: newBadgeIn.value.trim() || null,
+              sort_order: Math.round(Number(newSortIn.value) || 0),
+              is_active: newActiveCb.checked,
+              updated_at: new Date().toISOString(),
+            }], { onConflict: 'base_plan_id' });
+            if (upErr) return App.toast(upErr.message, 'error');
+            App.toast(`Saved subscription plan ${basePlanId}`, 'success');
+            await onReload();
+          },
+        }),
+      ]),
+    ]));
+  }
+
+  App.sections.subscriptions = async function renderSubscriptionsSection(workspace, topbarActions) {
+    App.clear(workspace);
+    App.clear(topbarActions);
+    const host = el('div', { class: 'stack-md' });
+    workspace.appendChild(host);
+    host.appendChild(el('div', { class: 'card muted', text: 'Loading subscription plans...' }));
+    try {
+      await renderSubscriptionPlansView(host, () => renderSubscriptionsSection(workspace, topbarActions));
+    } catch (err) {
+      App.clear(host);
+      host.appendChild(el('div', { class: 'alert alert-danger', text: err.message || 'Failed to load plus_plan_catalog.' }));
+    }
   };
 
   // ==================== ECONOMY & UNLOCKABLES ====================
@@ -232,6 +987,7 @@
     const contentHost = el('div', { class: 'stack-md' });
     const tabDefs = [
       ['app_config', 'App Config'],
+      ['plus_plan_catalog', 'Subscription Pricing'],
       ['chest_types', 'Chest Types'],
       ['trophy_levels', 'Trophy Levels'],
       ['unlockables', 'Unlockables (Locks)'],
@@ -275,6 +1031,8 @@
             })),
           ]);
           contentHost.appendChild(el('div', { class: 'table-wrap' }, table));
+        } else if (tabKey === 'plus_plan_catalog') {
+          await renderSubscriptionPlansView(contentHost, () => loadTab('plus_plan_catalog'));
         } else if (tabKey === 'chest_types') {
           const { data, error } = await sb.from('chest_types').select('*');
           if (error) throw error;
