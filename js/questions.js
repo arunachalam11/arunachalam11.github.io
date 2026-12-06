@@ -13,7 +13,7 @@
     questions: [],
     selectedIds: new Set(),
     editingId: null,
-    filters: { sourceType: '', exam: '', year: '', subjectId: '', status: '', search: '' },
+    filters: { sourceType: '', exam: '', year: '', subjectId: '', status: '', search: '', tagSearch: '' },
     sticky: { sourceType: 'pyq', exam: 'upsc_cms', examYear: String(new Date().getFullYear()), examSession: '', subjectId: '', chapterId: '', lessonId: '', nextQNo: '' },
   };
 
@@ -103,7 +103,9 @@
 
   async function fetchQuestions() {
     const sb = App.ensureClient();
-    let q = sb.from('questions').select('*').order('created_at', { ascending: false }).limit(250);
+    const hasTagOrSearch = Boolean(state.filters.tagSearch || state.filters.search);
+    const rowLimit = hasTagOrSearch ? 1000 : 250;
+    let q = sb.from('questions').select('*').order('created_at', { ascending: false }).limit(rowLimit);
     if (state.filters.sourceType) q = q.eq('source_type', state.filters.sourceType);
     if (state.filters.exam) q = q.eq('exam', state.filters.exam);
     if (state.filters.year && /^\d{4}$/.test(state.filters.year)) q = q.eq('exam_year', Number(state.filters.year));
@@ -829,7 +831,22 @@
       el('option', { value: '3', text: '3 — Hard' }),
     ]);
     const explInput = el('textarea', { placeholder: 'High-yield explanation & key takeaway...' });
-    const tagsInput = el('input', { type: 'text', placeholder: 'high-yield; cardiology; pyq' });
+    const tagsInput = el('input', { type: 'text', placeholder: 'high-yield; 1st-year; university-exam' });
+    const QUICK_TAG_PRESETS = ['1st-year', '2nd-year', '3rd-year', 'final-year', 'university-exam', 'high-yield'];
+    const quickTagPresetRow = el('div', { class: 'pill-group' }, QUICK_TAG_PRESETS.map((tagName) =>
+      el('button', {
+        type: 'button',
+        class: 'btn btn-ghost btn-sm',
+        text: `+ #${tagName}`,
+        onclick: () => {
+          const existing = tagsInput.value.split(/[;,]/).map((t) => t.trim()).filter(Boolean);
+          if (!existing.some((t) => t.toLowerCase() === tagName)) {
+            existing.push(tagName);
+            tagsInput.value = existing.join('; ');
+          }
+        },
+      })
+    ));
     const refInput = el('input', { type: 'text', placeholder: 'Harrison 21st ed. / Robbins' });
     const imgUrlInput = el('input', { type: 'url', placeholder: 'https://... (or upload image)' });
     const imgFileInput = el('input', { type: 'file', accept: 'image/*', class: 'hidden' });
@@ -1088,6 +1105,10 @@
         el('label', { class: 'field' }, [el('span', { text: 'Tags (semicolon or comma)' }), tagsInput]),
         el('label', { class: 'field' }, [el('span', { text: 'Reference' }), refInput]),
       ]),
+      el('div', { class: 'stack-xs' }, [
+        el('span', { class: 'muted xs', text: 'Quick MBBS Year & University Tags:' }),
+        quickTagPresetRow,
+      ]),
       el('div', { class: 'row' }, [
         el('label', { class: 'field', style: { flex: '1', minWidth: '200px' } }, [el('span', { text: 'Image URL (optional)' }), imgUrlInput]),
         imgFileInput,
@@ -1126,14 +1147,19 @@
       el('option', { value: 'live', text: 'Live' }),
       el('option', { value: 'retired', text: 'Retired' }),
     ]);
+    const fSubject = el('select', {});
+    buildOptionList(fSubject, App.taxonomy.subjects, (s) => s.id, (s) => s.name, 'All Subjects', state.filters.subjectId);
     const fYear = el('input', { type: 'number', placeholder: 'Year', style: { width: '92px' } });
-    const fSearch = el('input', { type: 'search', placeholder: 'Search stem or explanation...' });
+    const fSearch = el('input', { type: 'search', placeholder: 'Search stem, explanation, or tags...' });
+    const fTagSearch = el('input', { type: 'search', placeholder: 'Filter by tag (e.g. high-yield, 1st-year, university-exam)...' });
+    const tagChipsBar = el('div', { class: 'pill-group' });
     const listWrap = el('div', { class: 'stack-sm' });
     const bulkBar = el('div', { class: 'row hidden' });
 
     async function applyFilters() {
       state.filters.sourceType = fSource.value;
       state.filters.exam = fExam.value;
+      state.filters.subjectId = fSubject.value;
       state.filters.status = fStatus.value;
       state.filters.year = fYear.value.trim();
       state.selectedIds.clear();
@@ -1145,11 +1171,27 @@
       }
     }
 
-    [fSource, fExam, fStatus].forEach((sel) => sel.addEventListener('change', applyFilters));
+    [fSource, fExam, fSubject, fStatus].forEach((sel) => sel.addEventListener('change', applyFilters));
     fYear.addEventListener('change', applyFilters);
     fSearch.addEventListener('input', () => {
       state.filters.search = fSearch.value.trim().toLowerCase();
       renderQuestionList();
+    });
+    let tagFetchTimer = null;
+    fTagSearch.addEventListener('input', () => {
+      state.filters.tagSearch = fTagSearch.value.trim().toLowerCase();
+      renderQuestionList();
+      clearTimeout(tagFetchTimer);
+      tagFetchTimer = setTimeout(async () => {
+        try {
+          if (state.filters.tagSearch && state.questions.length <= 250) {
+            await fetchQuestions();
+            renderQuestionList();
+          }
+        } catch (_) {
+          // Non-fatal; local filtering already ran
+        }
+      }, 260);
     });
 
     async function bulkUpdateStatus(nextStatus) {
@@ -1183,15 +1225,81 @@
       bulkBar.appendChild(el('button', { type: 'button', class: 'btn btn-sm btn-danger-soft', text: 'Retire', onclick: () => bulkUpdateStatus('retired') }));
     }
 
+    function renderTagChips() {
+      App.clear(tagChipsBar);
+      const counts = new Map();
+      state.questions.forEach((q) => {
+        if (!Array.isArray(q.tags)) return;
+        q.tags.forEach((t) => {
+          const clean = String(t || '').trim();
+          if (!clean) return;
+          const key = clean.toLowerCase();
+          const prev = counts.get(key) || { label: clean, count: 0 };
+          prev.count += 1;
+          counts.set(key, prev);
+        });
+      });
+      const topTags = Array.from(counts.entries())
+        .sort((a, b) => b[1].count - a[1].count)
+        .slice(0, 12);
+
+      if (!topTags.length) return;
+      if (state.filters.tagSearch) {
+        tagChipsBar.appendChild(el('button', {
+          type: 'button',
+          class: 'pill-btn',
+          text: '✕ Clear tag filter',
+          onclick: () => {
+            fTagSearch.value = '';
+            state.filters.tagSearch = '';
+            renderQuestionList();
+          },
+        }));
+      }
+      topTags.forEach(([key, info]) => {
+        const isActive = state.filters.tagSearch === key;
+        tagChipsBar.appendChild(el('button', {
+          type: 'button',
+          class: `pill-btn ${isActive ? 'active' : ''}`,
+          text: `#${info.label} (${info.count})`,
+          onclick: async () => {
+            const next = isActive ? '' : info.label;
+            fTagSearch.value = next;
+            state.filters.tagSearch = next.toLowerCase();
+            if (next && state.questions.length <= 250) {
+              try { await fetchQuestions(); } catch (_) {}
+            }
+            renderQuestionList();
+          },
+        }));
+      });
+    }
+
     function renderQuestionList() {
       App.clear(listWrap);
       updateBulkBar();
+      renderTagChips();
       const term = state.filters.search;
-      const filtered = term
-        ? state.questions.filter((q) => (q.stem || '').toLowerCase().includes(term) || (q.explanation || '').toLowerCase().includes(term))
-        : state.questions;
+      const tagTerms = state.filters.tagSearch
+        .split(/[,;]+/)
+        .map((t) => t.trim().replace(/^#/, ''))
+        .filter(Boolean);
 
-      listWrap.appendChild(el('div', { class: 'muted xs', text: `Showing ${filtered.length} question(s) (latest 250 max)` }));
+      const filtered = state.questions.filter((q) => {
+        const tagsArr = Array.isArray(q.tags) ? q.tags.map((t) => String(t || '').toLowerCase()) : [];
+        if (tagTerms.length > 0) {
+          const allTagsMatched = tagTerms.every((tt) => tagsArr.some((qt) => qt.includes(tt)));
+          if (!allTagsMatched) return false;
+        }
+        if (!term) return true;
+        return (q.stem || '').toLowerCase().includes(term) ||
+          (q.explanation || '').toLowerCase().includes(term) ||
+          (q.reference || '').toLowerCase().includes(term) ||
+          tagsArr.some((qt) => qt.includes(term));
+      });
+
+      const limitLabel = (state.filters.tagSearch || state.filters.search) ? 'latest 1000 scanned' : 'latest 250 max';
+      listWrap.appendChild(el('div', { class: 'muted xs', text: `Showing ${filtered.length} question(s) (${limitLabel})` }));
       if (!filtered.length) {
         listWrap.appendChild(el('div', { class: 'card muted', text: 'No questions match the current filters.' }));
         return;
@@ -1234,11 +1342,32 @@
             },
           });
 
+          const rowTags = Array.isArray(q.tags) ? q.tags.filter(Boolean) : [];
+          const tagBadgesNode = rowTags.length
+            ? el('div', { class: 'row', style: { marginTop: '6px', gap: '4px' } }, rowTags.slice(0, 6).map((tag) =>
+                el('button', {
+                  type: 'button',
+                  class: 'badge badge-neutral',
+                  style: { cursor: 'pointer', textTransform: 'none' },
+                  text: `#${tag}`,
+                  onclick: async () => {
+                    fTagSearch.value = tag;
+                    state.filters.tagSearch = String(tag).toLowerCase();
+                    if (state.questions.length <= 250) {
+                      try { await fetchQuestions(); } catch (_) {}
+                    }
+                    renderQuestionList();
+                  },
+                })
+              ))
+            : null;
+
           return el('tr', {}, [
             el('td', {}, cb),
             el('td', { class: 'stem-cell' }, [
               el('div', { text: (q.stem || '').slice(0, 140) + ((q.stem || '').length > 140 ? '…' : '') }),
               el('div', { class: 'muted xs', style: { marginTop: '4px' }, text: meta }),
+              tagBadgesNode,
             ]),
             el('td', {}, el('span', { class: `badge badge-${q.status || 'draft'}`, text: q.status || 'draft' })),
             el('td', {}, el('div', { class: 'row' }, [
@@ -1283,8 +1412,9 @@
           onclick: () => openDuplicateCleanerModal(refreshBankAfterClean),
         }),
       ]),
-      el('div', { class: 'row' }, [fSource, fExam, fYear, fStatus]),
-      fSearch,
+      el('div', { class: 'row' }, [fSource, fExam, fSubject, fYear, fStatus]),
+      el('div', { class: 'grid-2' }, [fSearch, fTagSearch]),
+      tagChipsBar,
       bulkBar,
       listWrap,
     ]);
