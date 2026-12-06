@@ -712,3 +712,37 @@ tbody tr:last-child td { border-bottom: none; }
   .grid-2, .grid-3 { grid-template-columns: 1fr; }
   .verification-card-grid { grid-template-columns: 1fr; }
 }
+
+/* 5-Round Season Tournament Builder */
+.round-timeline {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+.round-step-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.round-step-card.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.picker-list-scroll {
+  max-height: 360px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+@media (max-width: 960px) {
+  .round-timeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
