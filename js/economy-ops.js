@@ -823,16 +823,79 @@
     workspace.appendChild(list);
   };
 
-  async function renderSubscriptionPlansView(contentHost, onReload) {
-    const sb = App.ensureClient();
+  function isPermissionDeniedError(err) {
+    if (!err) return false;
+    const code = String(err.code || '').trim();
+    const msg = String(err.message || err || '');
+    return code === '42501' || /permission denied/i.test(msg);
+  }
+
+  async function loadPlusPlanCatalog(sb) {
     const { data, error } = await sb
       .from('plus_plan_catalog')
       .select('*')
       .order('sort_order', { ascending: true });
-    if (error) throw error;
+    if (!error) return { rows: data || [], viaRpc: false };
+
+    if (isPermissionDeniedError(error)) {
+      const { data: rpcData, error: rpcErr } = await sb.rpc('admin_list_plus_plans');
+      if (!rpcErr) {
+        return { rows: Array.isArray(rpcData) ? rpcData : [], viaRpc: true };
+      }
+      const combined = new Error(
+        'Permission denied for table plus_plan_catalog. Run supabase/monetization_billing_ads_events.sql in your Supabase Dashboard SQL Editor to apply table GRANTs & admin RPCs.'
+      );
+      combined.code = '42501';
+      throw combined;
+    }
+    throw error;
+  }
+
+  async function savePlusPlanCatalog(sb, payload, isUpdate) {
+    if (isUpdate) {
+      const { error } = await sb
+        .from('plus_plan_catalog')
+        .update({
+          title: payload.title,
+          subtitle: payload.subtitle,
+          fallback_price_inr: payload.fallback_price_inr,
+          duration_days: payload.duration_days,
+          badge_text: payload.badge_text,
+          sort_order: payload.sort_order,
+          play_product_id: payload.play_product_id,
+          is_active: payload.is_active,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('base_plan_id', payload.base_plan_id);
+      if (!error) return null;
+      if (!isPermissionDeniedError(error)) return error;
+    } else {
+      const { error } = await sb
+        .from('plus_plan_catalog')
+        .upsert([{ ...payload, updated_at: new Date().toISOString() }], { onConflict: 'base_plan_id' });
+      if (!error) return null;
+      if (!isPermissionDeniedError(error)) return error;
+    }
+
+    const { error: rpcErr } = await sb.rpc('admin_upsert_plus_plan', {
+      p_base_plan_id: payload.base_plan_id,
+      p_play_product_id: payload.play_product_id,
+      p_title: payload.title,
+      p_subtitle: payload.subtitle,
+      p_duration_days: payload.duration_days,
+      p_fallback_price_inr: payload.fallback_price_inr,
+      p_badge_text: payload.badge_text,
+      p_sort_order: payload.sort_order,
+      p_is_active: payload.is_active,
+    });
+    return rpcErr || null;
+  }
+
+  async function renderSubscriptionPlansView(contentHost, onReload) {
+    const sb = App.ensureClient();
+    const { rows } = await loadPlusPlanCatalog(sb);
 
     App.clear(contentHost);
-    const rows = data || [];
 
     contentHost.appendChild(el('div', {
       class: 'alert alert-info',
@@ -873,7 +936,8 @@
                 if (Number.isNaN(parsedPrice) || parsedPrice < 0) return App.toast('Enter a valid non-negative INR price.', 'error');
                 if (Number.isNaN(parsedDays) || parsedDays <= 0) return App.toast('Duration days must be > 0.', 'error');
 
-                const { error: uErr } = await sb.from('plus_plan_catalog').update({
+                const uErr = await savePlusPlanCatalog(sb, {
+                  base_plan_id: plan.base_plan_id,
                   title: titleIn.value.trim(),
                   subtitle: subtitleIn.value.trim(),
                   fallback_price_inr: Math.round(parsedPrice),
@@ -882,8 +946,7 @@
                   sort_order: Math.round(Number(sortIn.value) || 0),
                   play_product_id: prodIn.value.trim() || 'neetpg_plus',
                   is_active: activeCb.checked,
-                  updated_at: new Date().toISOString(),
-                }).eq('base_plan_id', plan.base_plan_id);
+                }, true);
                 if (uErr) return App.toast(uErr.message, 'error');
                 App.toast(`Saved ${plan.base_plan_id} (₹${Math.round(parsedPrice)})`, 'success');
                 await onReload();
@@ -942,7 +1005,7 @@
             if (Number.isNaN(price) || price < 0) return App.toast('Enter a valid non-negative INR price.', 'error');
             if (Number.isNaN(days) || days <= 0) return App.toast('Duration days must be > 0.', 'error');
 
-            const { error: upErr } = await sb.from('plus_plan_catalog').upsert([{
+            const upErr = await savePlusPlanCatalog(sb, {
               base_plan_id: basePlanId,
               play_product_id: newProdIn.value.trim() || 'neetpg_plus',
               title,
@@ -952,8 +1015,7 @@
               badge_text: newBadgeIn.value.trim() || null,
               sort_order: Math.round(Number(newSortIn.value) || 0),
               is_active: newActiveCb.checked,
-              updated_at: new Date().toISOString(),
-            }], { onConflict: 'base_plan_id' });
+            }, false);
             if (upErr) return App.toast(upErr.message, 'error');
             App.toast(`Saved subscription plan ${basePlanId}`, 'success');
             await onReload();
