@@ -7,14 +7,14 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=20261207" />
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script defer src="js/supabase-client.js"></script>
-  <script defer src="js/questions.js"></script>
-  <script defer src="js/content.js"></script>
-  <script defer src="js/economy-ops.js"></script>
-  <script defer src="js/verifications.js"></script>
-  <script defer src="js/app.js"></script>
+  <script defer src="js/supabase-client.js?v=20261207"></script>
+  <script defer src="js/questions.js?v=20261207"></script>
+  <script defer src="js/content.js?v=20261207"></script>
+  <script defer src="js/economy-ops.js?v=20261207"></script>
+  <script defer src="js/verifications.js?v=20261207"></script>
+  <script defer src="js/app.js?v=20261207"></script>
 </head>
 <body>
   <!-- Auth / Project Setup Gate -->
@@ -73,7 +73,7 @@
         <div class="sidebar-brand">
           <span class="brand-badge sm">🩺</span>
           <div>
-            <strong>Admin Studio</strong>
+            <strong>Admin Studio <span class="muted xs">v2.4</span></strong>
             <div id="admin-user-label" class="muted xs">Admin</div>
           </div>
         </div>
@@ -98,6 +98,9 @@
         </button>
         <button class="nav-item" data-section="economy" type="button">
           <span class="nav-icon">💎</span><span>Economy &amp; Locks</span>
+        </button>
+        <button class="nav-item" data-section="subscriptions" type="button">
+          <span class="nav-icon">💳</span><span>Subscriptions</span>
         </button>
         <button class="nav-item" data-section="badges" type="button">
           <span class="nav-icon">🏅</span><span>Badges</span>
