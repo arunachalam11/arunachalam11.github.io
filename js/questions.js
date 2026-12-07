@@ -12,8 +12,16 @@
   const state = {
     questions: [],
     selectedIds: new Set(),
+    sessionToggledIds: new Set(),
     editingId: null,
-    filters: { sourceType: '', exam: '', year: '', subjectId: '', status: '', search: '', tagSearch: '' },
+    editingVerifiedAt: null,
+    editingVerifiedBy: null,
+    page: 0,
+    pageSize: 250,
+    totalFilteredCount: 0,
+    verificationCounts: { all: null, unverified: null, verified: null },
+    verificationSchemaMissing: false,
+    filters: { sourceType: '', exam: '', year: '', subjectId: '', status: '', verified: 'all', sortBy: 'newest', search: '', tagSearch: '' },
     sticky: { sourceType: 'pyq', exam: 'upsc_cms', examYear: String(new Date().getFullYear()), examSession: '', subjectId: '', chapterId: '', lessonId: '', nextQNo: '' },
   };
 
@@ -101,19 +109,93 @@
     return groups;
   }
 
-  async function fetchQuestions() {
-    const sb = App.ensureClient();
-    const hasTagOrSearch = Boolean(state.filters.tagSearch || state.filters.search);
-    const rowLimit = hasTagOrSearch ? 1000 : 250;
-    let q = sb.from('questions').select('*').order('created_at', { ascending: false }).limit(rowLimit);
+  function isVerificationSchemaError(err) {
+    if (!err) return false;
+    const msg = `${err.code || ''} ${err.message || ''} ${err.details || ''}`;
+    return /is_verified|verified_at|verified_by|admin_set_questions_verified|PGRST204|42703/i.test(msg);
+  }
+
+  function applyCommonMetadataFilters(query) {
+    let q = query;
     if (state.filters.sourceType) q = q.eq('source_type', state.filters.sourceType);
     if (state.filters.exam) q = q.eq('exam', state.filters.exam);
     if (state.filters.year && /^\d{4}$/.test(state.filters.year)) q = q.eq('exam_year', Number(state.filters.year));
     if (state.filters.subjectId) q = q.eq('subject_id', state.filters.subjectId);
     if (state.filters.status) q = q.eq('status', state.filters.status);
-    const { data, error } = await q;
-    if (error) throw error;
-    state.questions = data || [];
+    return q;
+  }
+
+  async function fetchVerificationCounts() {
+    const sb = App.ensureClient();
+    if (state.verificationSchemaMissing) {
+      state.verificationCounts = { all: null, unverified: null, verified: null };
+      return;
+    }
+    try {
+      const allQ = applyCommonMetadataFilters(sb.from('questions').select('id', { count: 'exact', head: true }));
+      const unvQ = applyCommonMetadataFilters(
+        sb.from('questions').select('id', { count: 'exact', head: true }).or('is_verified.is.false,is_verified.is.null'),
+      );
+      const verQ = applyCommonMetadataFilters(
+        sb.from('questions').select('id', { count: 'exact', head: true }).eq('is_verified', true),
+      );
+      const [allRes, unvRes, verRes] = await Promise.all([allQ, unvQ, verQ]);
+      if (isVerificationSchemaError(unvRes.error) || isVerificationSchemaError(verRes.error)) {
+        state.verificationSchemaMissing = true;
+        state.verificationCounts = { all: allRes.error ? null : (allRes.count ?? null), unverified: null, verified: null };
+        return;
+      }
+      state.verificationCounts = {
+        all: allRes.error ? null : (allRes.count ?? 0),
+        unverified: unvRes.error ? null : (unvRes.count ?? 0),
+        verified: verRes.error ? null : (verRes.count ?? 0),
+      };
+    } catch (_) {
+      // Non-fatal count refresh failure
+    }
+  }
+
+  async function fetchQuestions() {
+    const sb = App.ensureClient();
+    const hasTagOrSearch = Boolean(state.filters.tagSearch || state.filters.search);
+    const buildQuery = (includeVerificationFilter) => {
+      let q = applyCommonMetadataFilters(sb.from('questions').select('*', { count: 'exact' }));
+      if (includeVerificationFilter && !state.verificationSchemaMissing) {
+        if (state.filters.verified === 'unverified') {
+          q = q.or('is_verified.is.false,is_verified.is.null');
+        } else if (state.filters.verified === 'verified') {
+          q = q.eq('is_verified', true);
+        }
+      }
+      if (includeVerificationFilter && !state.verificationSchemaMissing && state.filters.sortBy === 'unverified_first') {
+        q = q.order('is_verified', { ascending: true }).order('created_at', { ascending: false });
+      } else if (state.filters.sortBy === 'exam_qno') {
+        q = q
+          .order('exam_year', { ascending: false, nullsFirst: false })
+          .order('exam_question_no', { ascending: true, nullsFirst: false })
+          .order('created_at', { ascending: false });
+      } else {
+        q = q.order('created_at', { ascending: false });
+      }
+      if (hasTagOrSearch) {
+        return q.range(0, 999);
+      }
+      const from = state.page * state.pageSize;
+      const to = from + state.pageSize - 1;
+      return q.range(from, to);
+    };
+
+    let res = await buildQuery(true);
+    if (res.error && isVerificationSchemaError(res.error)) {
+      state.verificationSchemaMissing = true;
+      res = await buildQuery(false);
+    } else if (!res.error && state.verificationSchemaMissing) {
+      state.verificationSchemaMissing = false;
+    }
+    if (res.error) throw res.error;
+    state.questions = res.data || [];
+    state.totalFilteredCount = typeof res.count === 'number' ? res.count : state.questions.length;
+    await fetchVerificationCounts();
     return state.questions;
   }
 
@@ -125,14 +207,79 @@
       }
       return sb.from('questions').insert([body]).select();
     };
-    let res = await runWrite(payload);
+    let currentBody = { ...payload };
+    let res = await runWrite(currentBody);
     if (res.error && /chapter_id/i.test(res.error.message || '')) {
-      const fallback = { ...payload };
-      delete fallback.chapter_id;
-      res = await runWrite(fallback);
+      delete currentBody.chapter_id;
+      res = await runWrite(currentBody);
+    }
+    if (res.error && isVerificationSchemaError(res.error)) {
+      state.verificationSchemaMissing = true;
+      delete currentBody.is_verified;
+      delete currentBody.verified_at;
+      delete currentBody.verified_by;
+      res = await runWrite(currentBody);
     }
     if (res.error) throw res.error;
     return (res.data || [])[0];
+  }
+
+  async function persistQuestionsVerified(questionIds, nextVerified) {
+    const sb = App.ensureClient();
+    const ids = Array.isArray(questionIds) ? questionIds.filter(Boolean) : [questionIds].filter(Boolean);
+    if (!ids.length) return { verifiedAt: null, verifiedBy: null };
+    const nowIso = nextVerified ? new Date().toISOString() : null;
+    const verifiedBy = nextVerified && App.user ? App.user.id : null;
+
+    let res = await sb
+      .from('questions')
+      .update({
+        is_verified: Boolean(nextVerified),
+        verified_at: nowIso,
+        verified_by: verifiedBy,
+      })
+      .in('id', ids)
+      .select('id, is_verified, verified_at, verified_by');
+
+    if (res.error) {
+      if (isVerificationSchemaError(res.error)) {
+        state.verificationSchemaMissing = true;
+        throw new Error('Run supabase/question_verification_flag.sql in Supabase SQL Editor first to enable Verified toggles.');
+      }
+      const rpcRes = await sb.rpc('admin_set_questions_verified', {
+        p_question_ids: ids,
+        p_is_verified: Boolean(nextVerified),
+      });
+      if (rpcRes.error) {
+        if (isVerificationSchemaError(rpcRes.error)) {
+          state.verificationSchemaMissing = true;
+          throw new Error('Run supabase/question_verification_flag.sql in Supabase SQL Editor first to enable Verified toggles.');
+        }
+        throw res.error;
+      }
+      return {
+        verifiedAt: (rpcRes.data && rpcRes.data.verified_at) || nowIso,
+        verifiedBy: (rpcRes.data && rpcRes.data.verified_by) || verifiedBy,
+      };
+    }
+
+    return { verifiedAt: nowIso, verifiedBy };
+  }
+
+  function buildVerifySwitch(isVerified, onClick, options = {}) {
+    const active = Boolean(isVerified);
+    return el('button', {
+      type: 'button',
+      role: 'switch',
+      'aria-checked': active ? 'true' : 'false',
+      disabled: Boolean(options.disabled),
+      title: options.title || (active ? 'Verified — click to mark Not Verified' : 'Not Verified — click to mark Verified'),
+      class: `verify-toggle ${active ? 'is-verified' : 'is-unverified'}`,
+      onclick: onClick,
+    }, [
+      el('span', { class: 'verify-switch-track' }, el('span', { class: 'verify-switch-thumb' })),
+      el('span', { text: options.busy ? 'Saving...' : (active ? 'Verified' : 'Not Verified') }),
+    ]);
   }
 
   function buildOptionList(selectEl, items, getVal, getLabel, placeholder, selected) {
@@ -765,6 +912,7 @@
           image_url: imageUrl,
           reference: cell('reference') || null,
           status: statusSelect.value,
+          is_verified: false,
         } : null;
 
         if (payload) parsedValid.push(payload);
@@ -903,9 +1051,16 @@
             const resolvedSubjectId = cleanRow.subject_id || (_autoCreateSubject ? ensuredBySlug.get(_autoCreateSubject.slug) : null);
             return { ...cleanRow, subject_id: resolvedSubjectId, status: statusSelect.value };
           });
-          let res = await sb.from('questions').insert(chunk);
+          let chunkPayload = chunk;
+          let res = await sb.from('questions').insert(chunkPayload);
           if (res.error && /chapter_id/i.test(res.error.message || '')) {
-            res = await sb.from('questions').insert(chunk.map(({ chapter_id, ...rest }) => rest));
+            chunkPayload = chunkPayload.map(({ chapter_id, ...rest }) => rest);
+            res = await sb.from('questions').insert(chunkPayload);
+          }
+          if (res.error && isVerificationSchemaError(res.error)) {
+            state.verificationSchemaMissing = true;
+            chunkPayload = chunkPayload.map(({ is_verified, ...rest }) => rest);
+            res = await sb.from('questions').insert(chunkPayload);
           }
           if (res.error) throw res.error;
           inserted += chunk.length;
@@ -954,6 +1109,7 @@
 
     const refreshBankAfterClean = async () => {
       state.selectedIds.clear();
+      state.sessionToggledIds.clear();
       await fetchQuestions();
       renderQuestionList();
     };
@@ -1026,6 +1182,21 @@
       chosenCorrect = letter;
       correctPills.forEach((b, i) => b.classList.toggle('active', ['A', 'B', 'C', 'D'][i] === letter));
     }
+
+    let formVerified = false;
+    const formVerifyHost = el('div');
+    function renderFormVerifySwitch() {
+      App.clear(formVerifyHost);
+      formVerifyHost.appendChild(buildVerifySwitch(
+        formVerified,
+        () => {
+          formVerified = !formVerified;
+          renderFormVerifySwitch();
+        },
+        { title: formVerified ? 'Verified — click to mark Not Verified' : 'Not Verified by default — click to mark Verified' },
+      ));
+    }
+    renderFormVerifySwitch();
 
     const diffSel = el('select', {}, [
       el('option', { value: '1', text: '1 — Easy' }),
@@ -1110,6 +1281,9 @@
       buildOptionList(subjectSel, App.taxonomy.subjects, (s) => s.id, (s) => `${s.icon || '📘'} ${s.name}`, '— Select Subject —', q ? q.subject_id : state.sticky.subjectId);
       if (q) {
         state.editingId = q.id;
+        state.editingVerifiedAt = q.verified_at || null;
+        state.editingVerifiedBy = q.verified_by || null;
+        formVerified = Boolean(q.is_verified);
         formTitle.textContent = `Edit Question`;
         sourceSel.value = q.source_type || 'original';
         examSel.value = q.exam || '';
@@ -1131,6 +1305,9 @@
         imgUrlInput.value = q.image_url || '';
       } else {
         state.editingId = null;
+        state.editingVerifiedAt = null;
+        state.editingVerifiedBy = null;
+        formVerified = false;
         formTitle.textContent = 'Quick Add Question';
         sourceSel.value = state.sticky.sourceType;
         examSel.value = state.sticky.exam;
@@ -1151,6 +1328,7 @@
         refInput.value = '';
         imgUrlInput.value = '';
       }
+      renderFormVerifySwitch();
       syncSourceVisibility();
     }
 
@@ -1174,6 +1352,7 @@
       const imgUrl = imgUrlInput.value.trim() || null;
       if (imgUrl && !App.isSafeHttpUrl(imgUrl)) return App.toast('Image URL must start with https://', 'error');
 
+      const nowIso = new Date().toISOString();
       const payload = {
         subject_id: subjectId,
         chapter_id: chapterSel.value || null,
@@ -1195,6 +1374,9 @@
         image_url: imgUrl,
         reference: refInput.value.trim() || null,
         status: statusSel.value,
+        is_verified: Boolean(formVerified),
+        verified_at: formVerified ? (state.editingVerifiedAt || nowIso) : null,
+        verified_by: formVerified ? (state.editingVerifiedBy || (App.user ? App.user.id : null)) : null,
       };
 
       saveBtn.disabled = true;
@@ -1317,7 +1499,10 @@
         uploadImgBtn,
       ]),
       el('div', { class: 'row-between' }, [
-        el('button', { type: 'button', class: 'btn btn-ghost btn-sm', text: 'Reset Form', onclick: () => fillForm(null) }),
+        el('div', { class: 'row' }, [
+          el('button', { type: 'button', class: 'btn btn-ghost btn-sm', text: 'Reset Form', onclick: () => fillForm(null) }),
+          formVerifyHost,
+        ]),
         el('div', { class: 'row' }, [saveBtn, saveNextBtn]),
       ]),
     ]);
@@ -1352,19 +1537,76 @@
     const fSubject = el('select', {});
     buildOptionList(fSubject, App.taxonomy.subjects, (s) => s.id, (s) => s.name, 'All Subjects', state.filters.subjectId);
     const fYear = el('input', { type: 'number', placeholder: 'Year', style: { width: '92px' } });
+    const fVerified = el('select', {}, [
+      el('option', { value: 'all', text: 'All Verification' }),
+      el('option', { value: 'unverified', text: 'Not Verified Only' }),
+      el('option', { value: 'verified', text: 'Verified Only' }),
+    ]);
+    fVerified.value = state.filters.verified || 'all';
+    const fSort = el('select', {}, [
+      el('option', { value: 'newest', text: 'Sort: Newest First' }),
+      el('option', { value: 'unverified_first', text: 'Sort: Unverified First' }),
+      el('option', { value: 'exam_qno', text: 'Sort: Exam Year & Q#' }),
+    ]);
+    fSort.value = state.filters.sortBy || 'newest';
     const fSearch = el('input', { type: 'search', placeholder: 'Search stem, explanation, or tags...' });
     const fTagSearch = el('input', { type: 'search', placeholder: 'Filter by tag (e.g. high-yield, 1st-year, university-exam)...' });
+    const verifyBarHost = el('div', { class: 'verify-filter-bar' });
+    const schemaWarningHost = el('div');
     const tagChipsBar = el('div', { class: 'pill-group' });
     const listWrap = el('div', { class: 'stack-sm' });
     const bulkBar = el('div', { class: 'row hidden' });
 
-    async function applyFilters() {
+    function renderVerifyBar() {
+      App.clear(schemaWarningHost);
+      if (state.verificationSchemaMissing) {
+        schemaWarningHost.appendChild(el('div', {
+          class: 'alert alert-warning',
+          text: 'Verification tracking column not found in Supabase yet. Run supabase/question_verification_flag.sql in your Supabase Dashboard SQL Editor to persist Verified / Not Verified toggles.',
+        }));
+      }
+
+      App.clear(verifyBarHost);
+      const counts = state.verificationCounts || {};
+      const fmtCount = (n) => (typeof n === 'number' ? ` (${n})` : '');
+      const pills = [
+        ['all', `All${fmtCount(counts.all)}`],
+        ['unverified', `⏳ Unverified${fmtCount(counts.unverified)}`],
+        ['verified', `✅ Verified${fmtCount(counts.verified)}`],
+      ];
+      const pillGroup = el('div', { class: 'pill-group' }, pills.map(([val, label]) =>
+        el('button', {
+          type: 'button',
+          class: `pill-btn ${state.filters.verified === val ? 'active' : ''}`,
+          text: label,
+          onclick: () => {
+            state.filters.verified = val;
+            fVerified.value = val;
+            applyFilters();
+          },
+        }),
+      ));
+      const refreshBtn = el('button', {
+        type: 'button',
+        class: 'btn btn-ghost btn-sm',
+        text: '↻ Refresh Queue',
+        onclick: () => applyFilters(),
+      });
+      verifyBarHost.appendChild(pillGroup);
+      verifyBarHost.appendChild(refreshBtn);
+    }
+
+    async function applyFilters(resetPage = true) {
       state.filters.sourceType = fSource.value;
       state.filters.exam = fExam.value;
       state.filters.subjectId = fSubject.value;
       state.filters.status = fStatus.value;
+      state.filters.verified = fVerified.value;
+      state.filters.sortBy = fSort.value;
       state.filters.year = fYear.value.trim();
+      if (resetPage) state.page = 0;
       state.selectedIds.clear();
+      state.sessionToggledIds.clear();
       try {
         await fetchQuestions();
         renderQuestionList();
@@ -1373,8 +1615,8 @@
       }
     }
 
-    [fSource, fExam, fSubject, fStatus].forEach((sel) => sel.addEventListener('change', applyFilters));
-    fYear.addEventListener('change', applyFilters);
+    [fSource, fExam, fSubject, fStatus, fVerified, fSort].forEach((sel) => sel.addEventListener('change', () => applyFilters(true)));
+    fYear.addEventListener('change', () => applyFilters(true));
     fSearch.addEventListener('input', () => {
       state.filters.search = fSearch.value.trim().toLowerCase();
       renderQuestionList();
@@ -1416,12 +1658,28 @@
       }
     }
 
+    async function bulkUpdateVerified(nextVerified) {
+      const ids = Array.from(state.selectedIds);
+      if (!ids.length) return;
+      try {
+        await persistQuestionsVerified(ids, nextVerified);
+        state.selectedIds.clear();
+        App.toast(`Marked ${ids.length} question(s) as ${nextVerified ? 'Verified' : 'Not Verified'}.`, 'success');
+        await fetchQuestions();
+        renderQuestionList();
+      } catch (err) {
+        App.toast(err.message || 'Bulk verification update failed.', 'error');
+      }
+    }
+
     function updateBulkBar() {
       App.clear(bulkBar);
       const n = state.selectedIds.size;
       bulkBar.classList.toggle('hidden', n === 0);
       if (!n) return;
       bulkBar.appendChild(el('span', { class: 'badge badge-info', text: `${n} selected` }));
+      bulkBar.appendChild(el('button', { type: 'button', class: 'btn btn-sm btn-primary', text: '✅ Mark Verified', onclick: () => bulkUpdateVerified(true) }));
+      bulkBar.appendChild(el('button', { type: 'button', class: 'btn btn-sm btn-outline', text: '⏳ Mark Unverified', onclick: () => bulkUpdateVerified(false) }));
       bulkBar.appendChild(el('button', { type: 'button', class: 'btn btn-sm btn-primary', text: 'Publish Live', onclick: () => bulkUpdateStatus('live') }));
       bulkBar.appendChild(el('button', { type: 'button', class: 'btn btn-sm btn-outline', text: 'Mark Reviewed', onclick: () => bulkUpdateStatus('reviewed') }));
       bulkBar.appendChild(el('button', { type: 'button', class: 'btn btn-sm btn-danger-soft', text: 'Retire', onclick: () => bulkUpdateStatus('retired') }));
@@ -1479,6 +1737,7 @@
 
     function renderQuestionList() {
       App.clear(listWrap);
+      renderVerifyBar();
       updateBulkBar();
       renderTagChips();
       const term = state.filters.search;
@@ -1488,6 +1747,12 @@
         .filter(Boolean);
 
       const filtered = state.questions.filter((q) => {
+        if (state.filters.verified === 'unverified' && q.is_verified === true && !state.sessionToggledIds.has(q.id)) {
+          return false;
+        }
+        if (state.filters.verified === 'verified' && !q.is_verified && !state.sessionToggledIds.has(q.id)) {
+          return false;
+        }
         const tagsArr = Array.isArray(q.tags) ? q.tags.map((t) => String(t || '').toLowerCase()) : [];
         if (tagTerms.length > 0) {
           const allTagsMatched = tagTerms.every((tt) => tagsArr.some((qt) => qt.includes(tt)));
@@ -1500,10 +1765,57 @@
           tagsArr.some((qt) => qt.includes(term));
       });
 
-      const limitLabel = (state.filters.tagSearch || state.filters.search) ? 'latest 1000 scanned' : 'latest 250 max';
-      listWrap.appendChild(el('div', { class: 'muted xs', text: `Showing ${filtered.length} question(s) (${limitLabel})` }));
+      const hasSearch = Boolean(state.filters.tagSearch || state.filters.search);
+      const totalPages = Math.max(1, Math.ceil((state.totalFilteredCount || filtered.length) / state.pageSize));
+      const rangeStart = hasSearch ? 1 : (state.page * state.pageSize + 1);
+      const rangeEnd = hasSearch ? filtered.length : (state.page * state.pageSize + filtered.length);
+      const summaryText = hasSearch
+        ? `Showing ${filtered.length} matching question(s) (scanned up to 1000)`
+        : filtered.length > 0
+          ? `Showing ${rangeStart}–${rangeEnd} of ${state.totalFilteredCount || filtered.length} question(s)`
+          : 'Showing 0 question(s)';
+
+      const paginationControls = (!hasSearch && totalPages > 1)
+        ? el('div', { class: 'row' }, [
+            el('button', {
+              type: 'button',
+              class: 'btn btn-outline btn-sm',
+              text: '← Prev',
+              disabled: state.page <= 0,
+              onclick: () => {
+                if (state.page > 0) {
+                  state.page -= 1;
+                  applyFilters(false);
+                }
+              },
+            }),
+            el('span', { class: 'muted xs', text: `Page ${state.page + 1} / ${totalPages}` }),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-outline btn-sm',
+              text: 'Next →',
+              disabled: state.page + 1 >= totalPages,
+              onclick: () => {
+                if (state.page + 1 < totalPages) {
+                  state.page += 1;
+                  applyFilters(false);
+                }
+              },
+            }),
+          ])
+        : null;
+
+      listWrap.appendChild(el('div', { class: 'row-between' }, [
+        el('div', { class: 'muted xs', text: summaryText }),
+        paginationControls,
+      ]));
       if (!filtered.length) {
-        listWrap.appendChild(el('div', { class: 'card muted', text: 'No questions match the current filters.' }));
+        listWrap.appendChild(el('div', {
+          class: 'card muted',
+          text: state.filters.verified === 'unverified'
+            ? 'All questions matching your current filters are verified!'
+            : 'No questions match the current filters.',
+        }));
         return;
       }
 
@@ -1521,6 +1833,7 @@
         el('thead', {}, el('tr', {}, [
           el('th', {}, selectAllCb),
           el('th', { text: 'Question' }),
+          el('th', { text: 'Verified' }),
           el('th', { text: 'Status' }),
           el('th', { text: 'Actions' }),
         ])),
@@ -1564,6 +1877,61 @@
               ))
             : null;
 
+          const verifyCellHost = el('div', { class: 'stack-xs' });
+          let toggling = false;
+          function renderRowVerifyCell() {
+            App.clear(verifyCellHost);
+            const verified = Boolean(q.is_verified);
+            const verifiedDate = verified && q.verified_at ? String(q.verified_at).slice(0, 10) : '';
+            verifyCellHost.appendChild(buildVerifySwitch(
+              verified,
+              async () => {
+                if (toggling) return;
+                const prevVerified = Boolean(q.is_verified);
+                const prevAt = q.verified_at || null;
+                const prevBy = q.verified_by || null;
+                const nextVerified = !prevVerified;
+
+                toggling = true;
+                q.is_verified = nextVerified;
+                state.sessionToggledIds.add(q.id);
+                renderRowVerifyCell();
+                try {
+                  const savedMeta = await persistQuestionsVerified([q.id], nextVerified);
+                  q.verified_at = savedMeta.verifiedAt;
+                  q.verified_by = savedMeta.verifiedBy;
+                  if (state.editingId === q.id) {
+                    formVerified = nextVerified;
+                    state.editingVerifiedAt = q.verified_at;
+                    state.editingVerifiedBy = q.verified_by;
+                    renderFormVerifySwitch();
+                  }
+                  await fetchVerificationCounts();
+                  renderVerifyBar();
+                  App.toast(nextVerified ? 'Marked as Verified!' : 'Marked as Not Verified.', 'success');
+                } catch (err) {
+                  q.is_verified = prevVerified;
+                  q.verified_at = prevAt;
+                  q.verified_by = prevBy;
+                  App.toast(err.message || 'Could not update verification status.', 'error');
+                } finally {
+                  toggling = false;
+                  renderRowVerifyCell();
+                }
+              },
+              {
+                busy: toggling,
+                title: verified
+                  ? `Verified${verifiedDate ? ` on ${verifiedDate}` : ''} — click to unverify`
+                  : 'Not Verified — click to mark Verified',
+              },
+            ));
+            if (verifiedDate) {
+              verifyCellHost.appendChild(el('span', { class: 'muted xs', text: `On ${verifiedDate}` }));
+            }
+          }
+          renderRowVerifyCell();
+
           return el('tr', {}, [
             el('td', {}, cb),
             el('td', { class: 'stem-cell' }, [
@@ -1571,6 +1939,7 @@
               el('div', { class: 'muted xs', style: { marginTop: '4px' }, text: meta }),
               tagBadgesNode,
             ]),
+            el('td', {}, verifyCellHost),
             el('td', {}, el('span', { class: `badge badge-${q.status || 'draft'}`, text: q.status || 'draft' })),
             el('td', {}, el('div', { class: 'row' }, [
               el('button', {
@@ -1614,7 +1983,9 @@
           onclick: () => openDuplicateCleanerModal(refreshBankAfterClean),
         }),
       ]),
-      el('div', { class: 'row' }, [fSource, fExam, fSubject, fYear, fStatus]),
+      schemaWarningHost,
+      verifyBarHost,
+      el('div', { class: 'row' }, [fSource, fExam, fSubject, fYear, fStatus, fVerified, fSort]),
       el('div', { class: 'grid-2' }, [fSearch, fTagSearch]),
       tagChipsBar,
       bulkBar,
