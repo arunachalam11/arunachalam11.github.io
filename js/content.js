@@ -5,11 +5,541 @@
   const RARITIES = ['common', 'rare', 'epic', 'legendary'];
   const FC_CSV_HEADERS = ['subject_slug', 'front', 'back', 'rarity', 'tags', 'image_url'];
 
-  // ==================== REVISION NOTES ====================
+  const PLAN_TIERS = [
+    { days: 25, title: '25 Day Revision', badge: 'Sprint' },
+    { days: 50, title: '50 Day Revision', badge: 'Fast Track' },
+    { days: 100, title: '100 Day Revision', badge: 'Comprehensive' },
+    { days: 200, title: '200 Day Revision', badge: 'Mastery' },
+  ];
+  const MAX_QUICK_MCQS = 10;
+  const MAX_PDF_BYTES = 25 * 1024 * 1024;
+
+  // ==================== REVISION PLANS & NOTES ====================
+  let revisionActiveSubtab = 'plans';
+  let selectedPlanDays = 25;
+  let selectedDayNumber = 1;
+
   App.sections.revision = async function renderRevisionSection(workspace, topbarActions) {
     App.clear(workspace);
     App.clear(topbarActions);
-    workspace.appendChild(el('div', { class: 'card muted', text: 'Loading revision notes...' }));
+
+    const tabsBar = el('div', { class: 'tabs' }, [
+      el('button', {
+        type: 'button',
+        class: `tab-btn ${revisionActiveSubtab === 'plans' ? 'active' : ''}`,
+        text: '📅 Day Plans (25 / 50 / 100 / 200 Days)',
+        onclick: () => {
+          revisionActiveSubtab = 'plans';
+          renderRevisionSection(workspace, topbarActions);
+        },
+      }),
+      el('button', {
+        type: 'button',
+        class: `tab-btn ${revisionActiveSubtab === 'notes' ? 'active' : ''}`,
+        text: '📝 Subject Markdown Notes',
+        onclick: () => {
+          revisionActiveSubtab = 'notes';
+          renderRevisionSection(workspace, topbarActions);
+        },
+      }),
+    ]);
+
+    const bodyMount = el('div', { class: 'stack-lg' });
+    workspace.appendChild(tabsBar);
+    workspace.appendChild(bodyMount);
+
+    if (revisionActiveSubtab === 'plans') {
+      await renderRevisionDayPlansTab(bodyMount, topbarActions);
+    } else {
+      await renderSubjectMarkdownNotesTab(bodyMount, topbarActions);
+    }
+  };
+
+  async function renderRevisionDayPlansTab(mount, topbarActions) {
+    App.clear(mount);
+    App.clear(topbarActions);
+    mount.appendChild(el('div', { class: 'card muted', text: 'Loading 25 / 50 / 100 / 200-Day revision plans...' }));
+
+    const sb = App.ensureClient();
+    const [daysRes, mcqRowsRes] = await Promise.all([
+      sb.from('revision_plan_days').select('*').order('plan_days', { ascending: true }).order('day_number', { ascending: true }).limit(1000),
+      sb.from('revision_day_mcqs').select('day_id').limit(5000),
+    ]);
+
+    if (daysRes.error) {
+      App.clear(mount);
+      mount.appendChild(el('div', {
+        class: 'alert alert-danger',
+        text: `Could not load revision_plan_days (${daysRes.error.message}). Make sure you have run supabase/revision_day_plans.sql in Supabase SQL Editor.`,
+      }));
+      return;
+    }
+
+    const allDays = daysRes.data || [];
+    const daysMapByPlan = new Map();
+    PLAN_TIERS.forEach((t) => daysMapByPlan.set(t.days, new Map()));
+    allDays.forEach((d) => {
+      if (!daysMapByPlan.has(d.plan_days)) daysMapByPlan.set(d.plan_days, new Map());
+      daysMapByPlan.get(d.plan_days).set(d.day_number, d);
+    });
+
+    const mcqCountByDayId = new Map();
+    if (!mcqRowsRes.error && Array.isArray(mcqRowsRes.data)) {
+      mcqRowsRes.data.forEach((row) => {
+        if (row && row.day_id) {
+          mcqCountByDayId.set(row.day_id, (mcqCountByDayId.get(row.day_id) || 0) + 1);
+        }
+      });
+    }
+
+    if (selectedDayNumber > selectedPlanDays) selectedDayNumber = 1;
+
+    topbarActions.appendChild(el('button', {
+      type: 'button',
+      class: 'btn btn-outline',
+      text: '↻ Refresh Plans',
+      onclick: () => renderRevisionDayPlansTab(mount, topbarActions),
+    }));
+
+    App.clear(mount);
+
+    // 1. Plan selector card (25 / 50 / 100 / 200 Days)
+    const planButtonsRow = el('div', { class: 'pill-group' });
+    const planSummaryText = el('div', { class: 'muted xs' });
+
+    // 2. Day list (left pane)
+    const daySearchInput = el('input', { type: 'search', placeholder: 'Jump to Day # or topic...' });
+    const dayListWrap = el('div', { class: 'day-list-scroll' });
+
+    // 3. Day editor (right pane)
+    const editorHeading = el('h3', { class: 'card-title' });
+    const editorSub = el('div', { class: 'muted xs', text: 'Upload a PDF for students to read, followed by up to 10 Quick Revision MCQs.' });
+    const titleInput = el('input', { type: 'text', placeholder: 'e.g. Day 1: General Pathology High-Yield' });
+    const subtitleInput = el('input', { type: 'text', placeholder: 'Topics covered today (optional)' });
+    const pubCb = el('input', { type: 'checkbox', checked: true });
+
+    const pdfFileInput = el('input', { type: 'file', accept: 'application/pdf,.pdf', class: 'hidden' });
+    const pdfUrlInput = el('input', { type: 'url', placeholder: 'https://.../revision-pdfs/...' });
+    const pdfNameInput = el('input', { type: 'text', placeholder: 'Display file name (auto-filled on upload)' });
+    const pdfStatusRow = el('div', { class: 'row-between' });
+    const pdfDropzone = el('div', { class: 'dropzone' }, [
+      el('div', { text: '📄 Click or drop a PDF here (max 25 MB)' }),
+      el('div', { class: 'muted xs', text: 'Uploads directly to Supabase Storage bucket: revision-pdfs' }),
+    ]);
+
+    let mcqDrafts = [];
+    let isUploadingPdf = false;
+    let isSavingDay = false;
+    let loadMcqToken = 0;
+
+    const mcqsHeaderCount = el('strong', { text: `Quick Revision MCQs (0 / ${MAX_QUICK_MCQS})` });
+    const addMcqBtn = el('button', {
+      type: 'button',
+      class: 'btn btn-outline btn-sm',
+      text: '＋ Add MCQ',
+    });
+    const mcqsListWrap = el('div', { class: 'stack-sm' });
+
+    function refreshPdfStatusRow() {
+      App.clear(pdfStatusRow);
+      const url = pdfUrlInput.value.trim();
+      const name = pdfNameInput.value.trim();
+      if (!url) {
+        pdfStatusRow.appendChild(el('span', { class: 'muted xs', text: 'No PDF attached yet for this day.' }));
+        return;
+      }
+      const left = el('div', { class: 'row' }, [
+        el('span', { class: 'badge badge-live', text: 'PDF Attached' }),
+        el('span', { class: 'xs', text: name || 'revision.pdf' }),
+      ]);
+      const actions = el('div', { class: 'row' });
+      if (App.isSafeHttpUrl(url)) {
+        actions.appendChild(el('a', {
+          href: url,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          class: 'btn btn-outline btn-sm',
+          text: 'Open PDF ↗',
+        }));
+      }
+      actions.appendChild(el('button', {
+        type: 'button',
+        class: 'btn btn-danger-soft btn-sm',
+        text: 'Clear PDF',
+        onclick: () => {
+          pdfUrlInput.value = '';
+          pdfNameInput.value = '';
+          refreshPdfStatusRow();
+        },
+      }));
+      pdfStatusRow.appendChild(left);
+      pdfStatusRow.appendChild(actions);
+    }
+
+    async function handlePdfUpload(file) {
+      if (!file || isUploadingPdf) return;
+      const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name || '');
+      if (!isPdf) return App.toast('Please select a .pdf file.', 'error');
+      if (file.size > MAX_PDF_BYTES) return App.toast('PDF exceeds 25 MB limit.', 'error');
+
+      isUploadingPdf = true;
+      pdfDropzone.firstChild.textContent = `Uploading ${file.name}...`;
+      try {
+        const folder = `plan_${selectedPlanDays}/day_${selectedDayNumber}`;
+        const publicUrl = await App.uploadToBucket('revision-pdfs', folder, file, 'application/pdf');
+        pdfUrlInput.value = publicUrl;
+        pdfNameInput.value = file.name;
+        refreshPdfStatusRow();
+        App.toast(`Uploaded ${file.name}! Click "Save Day & MCQs" to publish.`, 'success');
+      } catch (err) {
+        App.toast(err.message || 'PDF upload failed. Ensure revision-pdfs bucket exists.', 'error');
+      } finally {
+        isUploadingPdf = false;
+        pdfDropzone.firstChild.textContent = '📄 Click or drop a PDF here (max 25 MB)';
+        pdfFileInput.value = '';
+      }
+    }
+
+    pdfDropzone.addEventListener('click', () => pdfFileInput.click());
+    pdfFileInput.addEventListener('change', () => {
+      if (pdfFileInput.files && pdfFileInput.files[0]) handlePdfUpload(pdfFileInput.files[0]);
+    });
+    pdfDropzone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      pdfDropzone.classList.add('dragover');
+    });
+    pdfDropzone.addEventListener('dragleave', () => pdfDropzone.classList.remove('dragover'));
+    pdfDropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      pdfDropzone.classList.remove('dragover');
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) handlePdfUpload(f);
+    });
+    pdfUrlInput.addEventListener('input', refreshPdfStatusRow);
+
+    function renderMcqCards() {
+      App.clear(mcqsListWrap);
+      mcqsHeaderCount.textContent = `Quick Revision MCQs (${mcqDrafts.length} / ${MAX_QUICK_MCQS})`;
+      addMcqBtn.disabled = mcqDrafts.length >= MAX_QUICK_MCQS;
+
+      if (!mcqDrafts.length) {
+        mcqsListWrap.appendChild(el('div', {
+          class: 'muted xs',
+          text: 'No quick revision MCQs yet. Click "＋ Add MCQ" to create up to 10 questions shown right after reading the PDF.',
+        }));
+        return;
+      }
+
+      mcqDrafts.forEach((draft, idx) => {
+        const stemEl = el('textarea', {
+          placeholder: `Question ${idx + 1} stem...`,
+          value: draft.stem,
+          oninput: (e) => { draft.stem = e.target.value; },
+        });
+        const optA = el('input', { type: 'text', placeholder: 'Option A *', value: draft.option_a, oninput: (e) => { draft.option_a = e.target.value; } });
+        const optB = el('input', { type: 'text', placeholder: 'Option B *', value: draft.option_b, oninput: (e) => { draft.option_b = e.target.value; } });
+        const optC = el('input', { type: 'text', placeholder: 'Option C *', value: draft.option_c, oninput: (e) => { draft.option_c = e.target.value; } });
+        const optD = el('input', { type: 'text', placeholder: 'Option D *', value: draft.option_d, oninput: (e) => { draft.option_d = e.target.value; } });
+        const corrSel = el('select', {
+          onchange: (e) => { draft.correct_option = e.target.value; },
+        }, ['A', 'B', 'C', 'D'].map((k) => {
+          const o = el('option', { value: k, text: `Correct: ${k}` });
+          if ((draft.correct_option || 'A').toUpperCase() === k) o.selected = true;
+          return o;
+        }));
+        const expEl = el('textarea', {
+          placeholder: 'Concise clinical explanation (optional)...',
+          value: draft.explanation,
+          style: { minHeight: '64px' },
+          oninput: (e) => { draft.explanation = e.target.value; },
+        });
+
+        mcqsListWrap.appendChild(el('div', { class: 'mcq-card stack-sm' }, [
+          el('div', { class: 'row-between' }, [
+            el('div', { class: 'row' }, [
+              el('span', { class: 'badge badge-info', text: `Q${idx + 1}` }),
+              el('div', { style: { width: '132px' } }, corrSel),
+            ]),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-danger-soft btn-sm',
+              text: 'Remove',
+              onclick: () => {
+                mcqDrafts.splice(idx, 1);
+                renderMcqCards();
+              },
+            }),
+          ]),
+          stemEl,
+          el('div', { class: 'grid-2' }, [optA, optB, optC, optD]),
+          expEl,
+        ]));
+      });
+    }
+
+    addMcqBtn.addEventListener('click', () => {
+      if (mcqDrafts.length >= MAX_QUICK_MCQS) return;
+      mcqDrafts.push({
+        stem: '',
+        option_a: '',
+        option_b: '',
+        option_c: '',
+        option_d: '',
+        correct_option: 'A',
+        explanation: '',
+      });
+      renderMcqCards();
+    });
+
+    async function loadSelectedDayIntoEditor() {
+      const token = ++loadMcqToken;
+      const planMap = daysMapByPlan.get(selectedPlanDays) || new Map();
+      const existing = planMap.get(selectedDayNumber) || null;
+
+      editorHeading.textContent = `${selectedPlanDays} Day Revision · Day ${selectedDayNumber}`;
+      titleInput.value = existing ? (existing.title || `Day ${selectedDayNumber} Revision`) : `Day ${selectedDayNumber} Revision`;
+      subtitleInput.value = existing ? (existing.subtitle || '') : '';
+      pubCb.checked = existing ? Boolean(existing.is_published) : true;
+      pdfUrlInput.value = existing ? (existing.pdf_url || '') : '';
+      pdfNameInput.value = existing ? (existing.pdf_name || '') : '';
+      refreshPdfStatusRow();
+
+      mcqDrafts = [];
+      if (existing && existing.id) {
+        App.clear(mcqsListWrap);
+        mcqsListWrap.appendChild(el('div', { class: 'muted xs', text: 'Loading existing MCQs...' }));
+        const { data: mcqsData, error: mcqsErr } = await sb
+          .from('revision_day_mcqs')
+          .select('*')
+          .eq('day_id', existing.id)
+          .order('position', { ascending: true });
+        if (token !== loadMcqToken) return;
+        if (mcqsErr) {
+          App.toast(mcqsErr.message || 'Could not load MCQs for this day.', 'error');
+        } else {
+          mcqDrafts = (mcqsData || []).slice(0, MAX_QUICK_MCQS).map((m) => ({
+            stem: m.stem || '',
+            option_a: m.option_a || '',
+            option_b: m.option_b || '',
+            option_c: m.option_c || '',
+            option_d: m.option_d || '',
+            correct_option: (m.correct_option || 'A').toUpperCase(),
+            explanation: m.explanation || '',
+          }));
+        }
+      }
+      if (token === loadMcqToken) renderMcqCards();
+    }
+
+    const saveDayBtn = el('button', {
+      type: 'button',
+      class: 'btn btn-primary btn-lg',
+      text: 'Save Day & MCQs',
+      onclick: async () => {
+        if (isSavingDay || isUploadingPdf) return;
+        const cleanUrl = pdfUrlInput.value.trim();
+        if (cleanUrl && !App.isSafeHttpUrl(cleanUrl)) {
+          return App.toast('PDF URL must start with https:// or http://', 'error');
+        }
+
+        const nonBlankMcqs = mcqDrafts.filter((m) =>
+          m.stem.trim() || m.option_a.trim() || m.option_b.trim() || m.option_c.trim() || m.option_d.trim()
+        );
+        for (let i = 0; i < nonBlankMcqs.length; i++) {
+          const m = nonBlankMcqs[i];
+          if (!m.stem.trim() || !m.option_a.trim() || !m.option_b.trim() || !m.option_c.trim() || !m.option_d.trim()) {
+            return App.toast(`Question ${i + 1} requires a stem and all 4 options (A–D).`, 'error');
+          }
+        }
+
+        isSavingDay = true;
+        saveDayBtn.disabled = true;
+        saveDayBtn.textContent = 'Saving...';
+        try {
+          const dayPayload = {
+            plan_days: selectedPlanDays,
+            day_number: selectedDayNumber,
+            title: titleInput.value.trim() || `Day ${selectedDayNumber} Revision`,
+            subtitle: subtitleInput.value.trim() || null,
+            pdf_url: cleanUrl || null,
+            pdf_name: pdfNameInput.value.trim() || (cleanUrl ? `${selectedPlanDays}day_day${selectedDayNumber}.pdf` : null),
+            is_published: pubCb.checked,
+          };
+
+          const { data: savedDay, error: dayErr } = await sb
+            .from('revision_plan_days')
+            .upsert(dayPayload, { onConflict: 'plan_days,day_number' })
+            .select()
+            .single();
+          if (dayErr) throw dayErr;
+
+          const { error: delErr } = await sb.from('revision_day_mcqs').delete().eq('day_id', savedDay.id);
+          if (delErr) throw delErr;
+
+          const rowsToInsert = nonBlankMcqs.slice(0, MAX_QUICK_MCQS).map((m, idx) => ({
+            day_id: savedDay.id,
+            position: idx + 1,
+            stem: m.stem.trim(),
+            option_a: m.option_a.trim(),
+            option_b: m.option_b.trim(),
+            option_c: m.option_c.trim(),
+            option_d: m.option_d.trim(),
+            correct_option: ['A', 'B', 'C', 'D'].includes((m.correct_option || '').toUpperCase())
+              ? m.correct_option.toUpperCase()
+              : 'A',
+            explanation: (m.explanation || '').trim(),
+          }));
+
+          if (rowsToInsert.length > 0) {
+            const { error: insErr } = await sb.from('revision_day_mcqs').insert(rowsToInsert);
+            if (insErr) throw insErr;
+          }
+
+          daysMapByPlan.get(selectedPlanDays).set(selectedDayNumber, savedDay);
+          mcqCountByDayId.set(savedDay.id, rowsToInsert.length);
+          renderPlanButtons();
+          renderDayList();
+          App.toast(`Saved ${selectedPlanDays}-Day · Day ${selectedDayNumber} (${rowsToInsert.length} MCQs)!`, 'success');
+        } catch (err) {
+          App.toast(err.message || 'Could not save day.', 'error');
+        } finally {
+          isSavingDay = false;
+          saveDayBtn.disabled = false;
+          saveDayBtn.textContent = 'Save Day & MCQs';
+        }
+      },
+    });
+
+    function renderPlanButtons() {
+      App.clear(planButtonsRow);
+      PLAN_TIERS.forEach((tier) => {
+        const pMap = daysMapByPlan.get(tier.days) || new Map();
+        let ready = 0;
+        pMap.forEach((d) => {
+          if (d.pdf_url || (mcqCountByDayId.get(d.id) || 0) > 0) ready++;
+        });
+        planButtonsRow.appendChild(el('button', {
+          type: 'button',
+          class: `pill-btn ${selectedPlanDays === tier.days ? 'active' : ''}`,
+          text: `${tier.title} (${ready}/${tier.days})`,
+          onclick: () => {
+            selectedPlanDays = tier.days;
+            if (selectedDayNumber > selectedPlanDays) selectedDayNumber = 1;
+            renderPlanButtons();
+            renderDayList();
+            loadSelectedDayIntoEditor();
+          },
+        }));
+      });
+      const activeMap = daysMapByPlan.get(selectedPlanDays) || new Map();
+      let readyCount = 0;
+      activeMap.forEach((d) => {
+        if (d.pdf_url || (mcqCountByDayId.get(d.id) || 0) > 0) readyCount++;
+      });
+      planSummaryText.textContent = `${readyCount} of ${selectedPlanDays} days configured · Select any day on the left to upload its PDF and author up to 10 Quick Revision MCQs.`;
+    }
+
+    function renderDayList() {
+      App.clear(dayListWrap);
+      const q = daySearchInput.value.trim().toLowerCase();
+      const planMap = daysMapByPlan.get(selectedPlanDays) || new Map();
+
+      for (let dayNum = 1; dayNum <= selectedPlanDays; dayNum++) {
+        const dto = planMap.get(dayNum);
+        if (q) {
+          const matches =
+            `day ${dayNum}`.includes(q) ||
+            String(dayNum) === q ||
+            (dto && (dto.title || '').toLowerCase().includes(q)) ||
+            (dto && (dto.subtitle || '').toLowerCase().includes(q));
+          if (!matches) continue;
+        }
+
+        const hasPdf = Boolean(dto && dto.pdf_url);
+        const mcqCount = dto && dto.id ? (mcqCountByDayId.get(dto.id) || 0) : 0;
+
+        dayListWrap.appendChild(el('button', {
+          type: 'button',
+          class: `day-row ${dayNum === selectedDayNumber ? 'active' : ''}`,
+          onclick: () => {
+            selectedDayNumber = dayNum;
+            renderDayList();
+            loadSelectedDayIntoEditor();
+          },
+        }, [
+          el('div', { class: 'row', style: { flex: '1', minWidth: '0', flexWrap: 'nowrap' } }, [
+            el('div', { class: 'day-num-pill', text: String(dayNum) }),
+            el('div', { class: 'stack-xs', style: { minWidth: '0', flex: '1', gap: '2px' } }, [
+              el('strong', {
+                text: (dto && dto.title) ? dto.title : `Day ${dayNum}`,
+                style: { fontSize: '13px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+              }),
+              el('div', { class: 'row', style: { gap: '6px' } }, [
+                el('span', { class: `badge ${hasPdf ? 'badge-live' : 'badge-neutral'}`, text: hasPdf ? 'PDF' : 'No PDF' }),
+                el('span', { class: `badge ${mcqCount > 0 ? 'badge-info' : 'badge-neutral'}`, text: `${mcqCount}/10 MCQs` }),
+                dto && !dto.is_published ? el('span', { class: 'badge badge-draft', text: 'Draft' }) : null,
+              ]),
+            ]),
+          ]),
+        ]));
+      }
+    }
+
+    daySearchInput.addEventListener('input', renderDayList);
+
+    const planHeaderCard = el('div', { class: 'card stack-sm' }, [
+      el('h3', { class: 'card-title', text: 'Select Revision Schedule' }),
+      planButtonsRow,
+      planSummaryText,
+    ]);
+
+    const daysListCard = el('div', { class: 'card stack-md' }, [
+      el('div', { class: 'row-between' }, [
+        el('h3', { class: 'card-title', text: 'Days' }),
+        el('span', { class: 'muted xs', text: 'Tap a day to edit' }),
+      ]),
+      daySearchInput,
+      dayListWrap,
+    ]);
+
+    const editorCard = el('div', { class: 'card stack-md' }, [
+      el('div', { class: 'row-between' }, [
+        el('div', { class: 'stack-xs' }, [editorHeading, editorSub]),
+        saveDayBtn,
+      ]),
+      el('div', { class: 'grid-2' }, [
+        el('label', { class: 'field' }, [el('span', { text: 'Day Title' }), titleInput]),
+        el('label', { class: 'field' }, [el('span', { text: 'Subtitle / Topics (optional)' }), subtitleInput]),
+      ]),
+      el('label', { class: 'checkbox-row' }, [pubCb, el('span', { text: 'Published (visible to students)' })]),
+      el('div', { class: 'stack-sm' }, [
+        el('strong', { text: 'Day Revision PDF' }),
+        pdfFileInput,
+        pdfDropzone,
+        pdfStatusRow,
+        el('div', { class: 'grid-2' }, [
+          el('label', { class: 'field' }, [el('span', { text: 'PDF URL' }), pdfUrlInput]),
+          el('label', { class: 'field' }, [el('span', { text: 'PDF Display Name' }), pdfNameInput]),
+        ]),
+      ]),
+      el('div', { class: 'stack-sm' }, [
+        el('div', { class: 'row-between' }, [mcqsHeaderCount, addMcqBtn]),
+        mcqsListWrap,
+      ]),
+    ]);
+
+    mount.appendChild(planHeaderCard);
+    mount.appendChild(el('div', { class: 'split-pane' }, [daysListCard, editorCard]));
+
+    renderPlanButtons();
+    renderDayList();
+    await loadSelectedDayIntoEditor();
+  }
+
+  async function renderSubjectMarkdownNotesTab(mount, topbarActions) {
+    App.clear(mount);
+    App.clear(topbarActions);
+    mount.appendChild(el('div', { class: 'card muted', text: 'Loading subject revision notes...' }));
 
     await App.loadTaxonomy();
     const sb = App.ensureClient();
@@ -23,7 +553,7 @@
     const notes = data || [];
     const subjById = new Map(App.taxonomy.subjects.map((s) => [s.id, s]));
 
-    App.clear(workspace);
+    App.clear(mount);
     let editingId = null;
 
     const formTitle = el('h3', { class: 'card-title', text: 'New Revision Note' });
@@ -149,7 +679,7 @@
             : await sb.from('revision_notes').insert([payload]);
           if (res.error) throw res.error;
           App.toast(editingId ? 'Revision note updated!' : 'Revision note created!', 'success');
-          await renderRevisionSection(workspace, topbarActions);
+          await renderSubjectMarkdownNotesTab(mount, topbarActions);
         } catch (err) {
           App.toast(err.message || 'Could not save revision note.', 'error');
           saveBtn.disabled = false;
@@ -224,7 +754,7 @@
                   const res = await sb.from('revision_notes').delete().eq('id', n.id);
                   if (res.error) return App.toast(res.error.message, 'error');
                   App.toast('Note deleted.', 'success');
-                  await renderRevisionSection(workspace, topbarActions);
+                  await renderSubjectMarkdownNotesTab(mount, topbarActions);
                 },
               }),
             ])),
@@ -243,10 +773,11 @@
       listWrap,
     ]);
 
-    workspace.appendChild(el('div', { class: 'stack-lg' }, [editorCard, listCard]));
+    mount.appendChild(editorCard);
+    mount.appendChild(listCard);
     loadNoteIntoForm(null);
     renderNotesTable();
-  };
+  }
 
   // ==================== FLASHCARDS ====================
   function openFlashcardCsvModal(onImported) {
@@ -269,15 +800,14 @@
         return;
       }
       const idx = Object.fromEntries(headers.map((h, i) => [h, i]));
-      const subjBySlug = new Map(App.taxonomy.subjects.map((s) => [s.slug.toLowerCase(), s]));
-      const subjByName = new Map(App.taxonomy.subjects.map((s) => [s.name.toLowerCase(), s]));
       let errCount = 0;
 
       for (let i = 1; i < matrix.length; i++) {
         const cols = matrix[i];
         if (cols.every((c) => !c.trim())) continue;
         const cell = (k) => (cols[idx[k]] || '').trim();
-        const subj = subjBySlug.get(cell('subject_slug').toLowerCase()) || subjByName.get(cell('subject_slug').toLowerCase());
+        const resolvedSubj = App.resolveSubjectForImport(cell('subject_slug'));
+        const subj = resolvedSubj.subject;
         const front = cell('front');
         const back = cell('back');
         const rarity = (cell('rarity') || 'common').toLowerCase();
