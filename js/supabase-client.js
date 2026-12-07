@@ -72,14 +72,117 @@
     return App.taxonomy;
   };
 
-  App.uploadToBucket = async function (bucket, folder, file) {
+  App.CANONICAL_SUBJECTS = [
+    { slug: 'anatomy', name: 'Anatomy', icon: '🦴', position: 1, aliases: ['anat'] },
+    { slug: 'physiology', name: 'Physiology', icon: '🫀', position: 2, aliases: ['physio'] },
+    { slug: 'biochemistry', name: 'Biochemistry', icon: '🧬', position: 3, aliases: ['biochem'] },
+    { slug: 'pathology', name: 'Pathology', icon: '🔬', position: 4, aliases: ['patho'] },
+    { slug: 'pharmacology', name: 'Pharmacology', icon: '💊', position: 5, aliases: ['pharma'] },
+    { slug: 'microbiology', name: 'Microbiology', icon: '🦠', position: 6, aliases: ['micro'] },
+    { slug: 'forensic-medicine', name: 'Forensic Medicine', icon: '⚖️', position: 7, aliases: ['fmt', 'forensic', 'forensic_medicine', 'forensic-medicine-and-toxicology'] },
+    { slug: 'community-medicine', name: 'Community Medicine', icon: '🏥', position: 8, aliases: ['psm', 'community_medicine', 'preventive-and-social-medicine', 'preventive_and_social_medicine', 'social-and-preventive-medicine', 'spm'] },
+    { slug: 'medicine', name: 'General Medicine', icon: '🩺', position: 9, aliases: ['general-medicine', 'general_medicine', 'internal-medicine', 'internal_medicine', 'gen-med'] },
+    { slug: 'surgery', name: 'General Surgery', icon: '🔪', position: 10, aliases: ['general-surgery', 'general_surgery', 'gen-surg'] },
+    { slug: 'obgyn', name: 'Obstetrics & Gynaecology', icon: '🤰', position: 11, aliases: ['obg', 'ob-gyn', 'ob_gyn', 'obs-gyne', 'obs_gyne', 'obs-gyn', 'obs-and-gyne', 'obg-gynae', 'obstetrics-and-gynaecology', 'obstetrics-gynaecology', 'obstetrics-and-gynecology', 'obstetrics-gynecology', 'obstetrics_and_gynaecology', 'obstetrics', 'gynaecology', 'gynecology'] },
+    { slug: 'pediatrics', name: 'Pediatrics', icon: '👶', position: 12, aliases: ['paediatrics', 'peds', 'paeds', 'pediatric', 'paediatric'] },
+    { slug: 'ophthalmology', name: 'Ophthalmology', icon: '👁️', position: 13, aliases: ['ophtha', 'ophthal'] },
+    { slug: 'ent', name: 'ENT', icon: '👂', position: 14, aliases: ['otorhinolaryngology', 'otolaryngology', 'ear-nose-throat', 'e-n-t'] },
+    { slug: 'orthopedics', name: 'Orthopedics', icon: '🦿', position: 15, aliases: ['orthopaedics', 'ortho', 'orthopedic', 'orthopaedic'] },
+    { slug: 'dermatology', name: 'Dermatology', icon: '🩹', position: 16, aliases: ['derm', 'derma', 'dermatology-and-venereology', 'skin', 'skin-and-vd'] },
+    { slug: 'psychiatry', name: 'Psychiatry', icon: '🧠', position: 17, aliases: ['psych'] },
+    { slug: 'anesthesia', name: 'Anesthesia', icon: '💉', position: 18, aliases: ['anaesthesia', 'anesthesiology', 'anaesthesiology', 'anesth', 'anaesth'] },
+    { slug: 'radiology', name: 'Radiology', icon: '🩻', position: 19, aliases: ['radiodiagnosis', 'radio', 'radio-diagnosis', 'radiodiagnosis-and-imaging'] },
+  ];
+
+  function normalizeSubjKey(val) {
+    return String(val || '')
+      .trim()
+      .toLowerCase()
+      .replace(/&/g, ' and ')
+      .replace(/[_\s/]+/g, '-')
+      .replace(/[^a-z0-9-]+/g, '')
+      .replace(/-+/g, '-')
+      .replace(/^-+|-+$/g, '');
+  }
+
+  function findCanonicalSubject(rawValue) {
+    const raw = String(rawValue || '').trim().toLowerCase();
+    const norm = normalizeSubjKey(raw);
+    if (!raw && !norm) return null;
+    return App.CANONICAL_SUBJECTS.find((c) => {
+      if (c.slug === raw || c.slug === norm || c.name.toLowerCase() === raw || normalizeSubjKey(c.name) === norm) {
+        return true;
+      }
+      return (c.aliases || []).some((a) => a === raw || normalizeSubjKey(a) === norm);
+    }) || null;
+  }
+
+  App.resolveSubjectForImport = function (rawValue) {
+    const raw = String(rawValue || '').trim().toLowerCase();
+    const norm = normalizeSubjKey(raw);
+    if (!raw && !norm) return { subject: null, needsCreate: false, canonical: null };
+
+    const subjects = App.taxonomy.subjects || [];
+    const direct = subjects.find((s) => {
+      const sSlug = String(s.slug || '').trim().toLowerCase();
+      const sName = String(s.name || '').trim().toLowerCase();
+      return sSlug === raw || normalizeSubjKey(sSlug) === norm || sName === raw || normalizeSubjKey(sName) === norm;
+    });
+    if (direct) return { subject: direct, needsCreate: false, canonical: findCanonicalSubject(raw) };
+
+    const canonical = findCanonicalSubject(raw);
+    if (!canonical) return { subject: null, needsCreate: false, canonical: null };
+
+    const keySet = new Set([
+      canonical.slug,
+      normalizeSubjKey(canonical.name),
+      ...(canonical.aliases || []).map(normalizeSubjKey),
+    ]);
+    const viaAlias = subjects.find((s) => (
+      keySet.has(normalizeSubjKey(s.slug)) || keySet.has(normalizeSubjKey(s.name))
+    ));
+    if (viaAlias) return { subject: viaAlias, needsCreate: false, canonical };
+
+    return { subject: null, needsCreate: true, canonical };
+  };
+
+  App.ensureCanonicalSubjectInDb = async function (canonical) {
+    const existing = App.resolveSubjectForImport(canonical.slug);
+    if (existing.subject) return existing.subject;
+
+    const sb = App.ensureClient();
+    const row = {
+      name: canonical.name,
+      slug: canonical.slug,
+      icon: canonical.icon || '📘',
+      position: canonical.position || (App.taxonomy.subjects.length + 1),
+      is_published: true,
+    };
+    let res = await sb.from('subjects').insert([row]).select();
+    if (res.error && /is_published/i.test(res.error.message || '')) {
+      const { is_published, ...fallbackRow } = row;
+      res = await sb.from('subjects').insert([fallbackRow]).select();
+    }
+    if (!res.error && res.data && res.data[0]) {
+      App.taxonomy.subjects.push(res.data[0]);
+      return res.data[0];
+    }
+    // On conflict (already created concurrently or by alias), re-fetch taxonomy and resolve
+    await App.loadTaxonomy(true);
+    const refreshed = App.resolveSubjectForImport(canonical.slug);
+    if (refreshed.subject) return refreshed.subject;
+    throw (res.error || new Error(`Failed to create subject '${canonical.name}'`));
+  };
+
+  App.uploadToBucket = async function (bucket, folder, file, contentTypeOverride) {
     const sb = App.ensureClient();
     const ext = (file.name.split('.').pop() || 'png').toLowerCase().replace(/[^a-z0-9]/g, '') || 'png';
     const rand = Math.random().toString(36).slice(2, 10);
     const path = `${folder}/${Date.now()}_${rand}.${ext}`;
+    const inferredType = ext === 'pdf' ? 'application/pdf' : 'image/png';
     const { error } = await sb.storage.from(bucket).upload(path, file, {
       upsert: true,
-      contentType: file.type || 'image/png',
+      contentType: contentTypeOverride || file.type || inferredType,
     });
     if (error) throw error;
     const { data } = sb.storage.from(bucket).getPublicUrl(path);
@@ -222,6 +325,89 @@
     return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
 
+  const preloadedImageUrls = new Set();
+  const inFlightImagePreloads = new Map();
+
+  // Background single-image preloader with in-flight and completed URL deduplication
+  App.preloadImage = function (rawUrl) {
+    const url = String(rawUrl || '').trim();
+    if (!App.isSafeHttpUrl(url)) return false;
+    if (preloadedImageUrls.has(url) || inFlightImagePreloads.has(url)) return false;
+    const img = new Image();
+    img.decoding = 'async';
+    inFlightImagePreloads.set(url, img);
+    img.onload = () => {
+      inFlightImagePreloads.delete(url);
+      preloadedImageUrls.add(url);
+    };
+    img.onerror = () => {
+      inFlightImagePreloads.delete(url);
+    };
+    img.src = url;
+    return true;
+  };
+
+  // Graceful image error + retry handler without altering existing layout design
+  App.attachImageErrorFallback = function (img, options = {}) {
+    if (!img) return img;
+    const errorMessage = options.message || 'Unable to load image';
+    let fallbackEl = null;
+
+    img.addEventListener('load', () => {
+      if (fallbackEl && fallbackEl.parentNode) {
+        fallbackEl.parentNode.removeChild(fallbackEl);
+      }
+      img.style.display = '';
+      if (options.clearMinHeightOnLoad) {
+        img.style.minHeight = '';
+      }
+    });
+
+    img.addEventListener('error', () => {
+      if (!img.parentNode) return;
+      img.style.display = 'none';
+      if (!fallbackEl) {
+        const retryBtn = App.el('button', {
+          type: 'button',
+          class: 'btn btn-ghost btn-sm',
+          text: 'Retry',
+          onclick: (e) => {
+            e.stopPropagation();
+            if (fallbackEl && fallbackEl.parentNode) {
+              fallbackEl.parentNode.removeChild(fallbackEl);
+            }
+            img.style.display = '';
+            if (typeof options.onRetry === 'function') {
+              options.onRetry();
+            } else {
+              const currentSrc = img.getAttribute('src') || '';
+              img.removeAttribute('src');
+              img.setAttribute('src', currentSrc);
+            }
+          },
+        });
+        fallbackEl = App.el(
+          'div',
+          {
+            class: 'stack-xs',
+            style: {
+              alignItems: 'center',
+              justifyContent: 'center',
+              minHeight: options.fallbackMinHeight || '120px',
+              padding: '12px',
+              textAlign: 'center',
+            },
+          },
+          [App.el('span', { class: 'muted xs', text: errorMessage }), retryBtn]
+        );
+      }
+      if (!fallbackEl.parentNode) {
+        img.parentNode.insertBefore(fallbackEl, img.nextSibling);
+      }
+    });
+    return img;
+  };
+
   // Safe Markdown renderer using DOM nodes only (no raw innerHTML)
   App.renderSafeMarkdown = function (container, markdown) {
     App.clear(container);
@@ -243,7 +429,18 @@
         }
         if (match[2] !== undefined && match[3] !== undefined) {
           if (App.isSafeHttpUrl(match[3])) {
-            parent.appendChild(App.el('img', { src: match[3].trim(), alt: match[2] || 'Image' }));
+            const img = App.el('img', {
+              src: match[3].trim(),
+              alt: match[2] || 'Image',
+              loading: 'lazy',
+              decoding: 'async',
+              style: { minHeight: '140px' },
+            });
+            App.attachImageErrorFallback(img, {
+              fallbackMinHeight: '140px',
+              clearMinHeightOnLoad: true,
+            });
+            parent.appendChild(img);
           } else {
             parent.appendChild(document.createTextNode(match[0]));
           }
