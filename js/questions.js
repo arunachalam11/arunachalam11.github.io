@@ -493,6 +493,106 @@
     runScan();
   }
 
+  const FALLBACK_CANONICAL_SUBJECTS = [
+    { slug: 'anatomy', name: 'Anatomy', icon: '🦴', position: 1, aliases: ['anat'] },
+    { slug: 'physiology', name: 'Physiology', icon: '🫀', position: 2, aliases: ['physio'] },
+    { slug: 'biochemistry', name: 'Biochemistry', icon: '🧬', position: 3, aliases: ['biochem'] },
+    { slug: 'pathology', name: 'Pathology', icon: '🔬', position: 4, aliases: ['patho'] },
+    { slug: 'pharmacology', name: 'Pharmacology', icon: '💊', position: 5, aliases: ['pharma'] },
+    { slug: 'microbiology', name: 'Microbiology', icon: '🦠', position: 6, aliases: ['micro'] },
+    { slug: 'forensic-medicine', name: 'Forensic Medicine', icon: '⚖️', position: 7, aliases: ['fmt', 'forensic', 'forensic_medicine', 'forensic-medicine-and-toxicology'] },
+    { slug: 'community-medicine', name: 'Community Medicine', icon: '🏥', position: 8, aliases: ['psm', 'community_medicine', 'preventive-and-social-medicine', 'social-and-preventive-medicine', 'spm'] },
+    { slug: 'medicine', name: 'General Medicine', icon: '🩺', position: 9, aliases: ['general-medicine', 'general_medicine', 'internal-medicine', 'gen-med'] },
+    { slug: 'surgery', name: 'General Surgery', icon: '🔪', position: 10, aliases: ['general-surgery', 'general_surgery', 'gen-surg'] },
+    { slug: 'obgyn', name: 'Obstetrics & Gynaecology', icon: '🤰', position: 11, aliases: ['obg', 'ob-gyn', 'ob_gyn', 'obs-gyne', 'obs-gyn', 'obg-gynae', 'obstetrics-and-gynaecology', 'obstetrics-gynaecology', 'obstetrics-and-gynecology', 'obstetrics-gynecology', 'obstetrics', 'gynaecology', 'gynecology'] },
+    { slug: 'pediatrics', name: 'Pediatrics', icon: '👶', position: 12, aliases: ['paediatrics', 'peds', 'paeds'] },
+    { slug: 'ophthalmology', name: 'Ophthalmology', icon: '👁️', position: 13, aliases: ['ophtha', 'ophthal'] },
+    { slug: 'ent', name: 'ENT', icon: '👂', position: 14, aliases: ['otorhinolaryngology', 'otolaryngology', 'ear-nose-throat', 'e-n-t'] },
+    { slug: 'orthopedics', name: 'Orthopedics', icon: '🦿', position: 15, aliases: ['orthopaedics', 'ortho', 'orthopedic', 'orthopaedic'] },
+    { slug: 'dermatology', name: 'Dermatology', icon: '🩹', position: 16, aliases: ['derm', 'derma', 'dermatology-and-venereology', 'skin', 'skin-and-vd'] },
+    { slug: 'psychiatry', name: 'Psychiatry', icon: '🧠', position: 17, aliases: ['psych'] },
+    { slug: 'anesthesia', name: 'Anesthesia', icon: '💉', position: 18, aliases: ['anaesthesia', 'anesthesiology', 'anaesthesiology', 'anesth', 'anaesth'] },
+    { slug: 'radiology', name: 'Radiology', icon: '🩻', position: 19, aliases: ['radiodiagnosis', 'radio', 'radio-diagnosis', 'radiodiagnosis-and-imaging'] },
+  ];
+
+  function normSubjSlug(v) {
+    return String(v || '').trim().toLowerCase()
+      .replace(/&/g, ' and ')
+      .replace(/[_\s/]+/g, '-')
+      .replace(/[^a-z0-9-]+/g, '')
+      .replace(/-+/g, '-')
+      .replace(/^-+|-+$/g, '');
+  }
+
+  function resolveSubjectSafe(rawValue) {
+    if (typeof App.resolveSubjectForImport === 'function') {
+      const res = App.resolveSubjectForImport(rawValue);
+      if (res && (res.subject || res.canonical)) return res;
+    }
+    const raw = String(rawValue || '').trim().toLowerCase();
+    const norm = normSubjSlug(raw);
+    if (!raw && !norm) return { subject: null, needsCreate: false, canonical: null };
+    const subjects = (App.taxonomy && App.taxonomy.subjects) || [];
+    const direct = subjects.find((s) => {
+      const sl = String(s.slug || '').trim().toLowerCase();
+      const nm = String(s.name || '').trim().toLowerCase();
+      return sl === raw || normSubjSlug(sl) === norm || nm === raw || normSubjSlug(nm) === norm;
+    });
+    if (direct) return { subject: direct, needsCreate: false, canonical: null };
+
+    const canonical = FALLBACK_CANONICAL_SUBJECTS.find((c) => (
+      c.slug === raw || c.slug === norm || c.name.toLowerCase() === raw || normSubjSlug(c.name) === norm ||
+      (c.aliases || []).some((a) => a === raw || normSubjSlug(a) === norm)
+    )) || null;
+    if (!canonical) return { subject: null, needsCreate: false, canonical: null };
+
+    const keySet = new Set([canonical.slug, normSubjSlug(canonical.name), ...(canonical.aliases || []).map(normSubjSlug)]);
+    const viaAlias = subjects.find((s) => keySet.has(normSubjSlug(s.slug)) || keySet.has(normSubjSlug(s.name)));
+    if (viaAlias) return { subject: viaAlias, needsCreate: false, canonical };
+    return { subject: null, needsCreate: true, canonical };
+  }
+
+  async function ensureSubjectSafe(canonical) {
+    if (typeof App.ensureCanonicalSubjectInDb === 'function') {
+      return App.ensureCanonicalSubjectInDb(canonical);
+    }
+    const sb = App.ensureClient();
+    const row = {
+      name: canonical.name,
+      slug: canonical.slug,
+      icon: canonical.icon || '📘',
+      position: canonical.position || 1,
+      is_published: true,
+    };
+    let res = await sb.from('subjects').insert([row]).select();
+    if (res.error && /is_published/i.test(res.error.message || '')) {
+      const { is_published, ...fallbackRow } = row;
+      res = await sb.from('subjects').insert([fallbackRow]).select();
+    }
+    if (!res.error && res.data && res.data[0]) {
+      App.taxonomy.subjects.push(res.data[0]);
+      return res.data[0];
+    }
+    await App.loadTaxonomy(true);
+    const refreshed = resolveSubjectSafe(canonical.slug);
+    if (refreshed.subject) return refreshed.subject;
+    throw (res.error || new Error(`Failed to create subject '${canonical.name}'`));
+  }
+
+  async function syncAllCanonicalSubjects() {
+    await App.loadTaxonomy(true);
+    const created = [];
+    for (const canonical of FALLBACK_CANONICAL_SUBJECTS) {
+      const resolved = resolveSubjectSafe(canonical.slug);
+      if (resolved.needsCreate && resolved.canonical) {
+        await ensureSubjectSafe(resolved.canonical);
+        created.push(canonical.name);
+      }
+    }
+    await App.loadTaxonomy(true);
+    return created;
+  }
+
   function openCsvImportModal(onImported) {
     let parsedValid = [];
     let existingSignatures = new Set();
@@ -505,8 +605,48 @@
     const skipDuplicatesCb = el('input', { type: 'checkbox', checked: true });
     const fileInput = el('input', { type: 'file', accept: '.csv,text/csv', class: 'hidden' });
     const pasteArea = el('textarea', { placeholder: 'Or paste CSV text directly here (header row + data rows)...' });
+    const subjectSyncBanner = el('div', { class: 'stack-xs' });
     const previewBox = el('div', { class: 'stack-sm' });
     const importBtn = el('button', { class: 'btn btn-primary', type: 'button', text: 'Import Valid Rows', disabled: true });
+
+    function renderSubjectSyncStatus() {
+      App.clear(subjectSyncBanner);
+      const missing = FALLBACK_CANONICAL_SUBJECTS.filter((c) => resolveSubjectSafe(c.slug).needsCreate);
+      if (missing.length === 0) {
+        subjectSyncBanner.appendChild(el('div', {
+          class: 'alert alert-success',
+          text: `Subjects ready: all 19 NEET PG subjects matched in Supabase (${App.taxonomy.subjects.length} total).`,
+        }));
+      } else {
+        const syncBtn = el('button', {
+          type: 'button',
+          class: 'btn btn-outline btn-sm',
+          text: `Sync ${missing.length} Missing Subject(s) Now`,
+          onclick: async () => {
+            syncBtn.disabled = true;
+            syncBtn.textContent = 'Syncing...';
+            try {
+              const created = await syncAllCanonicalSubjects();
+              renderSubjectSyncStatus();
+              if (pasteArea.value.trim()) validateCsv(pasteArea.value);
+              App.toast(created.length ? `Created ${created.length} subject(s) in Supabase!` : 'All 19 subjects already synced.', 'success');
+            } catch (err) {
+              App.toast(err.message || 'Could not sync missing subjects. Check admin RLS on subjects table.', 'error');
+              syncBtn.disabled = false;
+              syncBtn.textContent = `Sync ${missing.length} Missing Subject(s) Now`;
+            }
+          },
+        });
+        subjectSyncBanner.appendChild(el('div', { class: 'alert alert-warning row-between' }, [
+          el('span', {
+            text: `${19 - missing.length}/19 NEET PG subjects found in Supabase. Missing (${missing.length}: ${missing.map((m) => m.name).join(', ')}) will be auto-created on import.`,
+          }),
+          syncBtn,
+        ]));
+      }
+    }
+
+    renderSubjectSyncStatus();
 
     fetchAllQuestionsForDedup()
       .then((all) => {
@@ -534,10 +674,10 @@
         return;
       }
       const idx = Object.fromEntries(headers.map((h, i) => [h, i]));
-      const subjBySlug = new Map(App.taxonomy.subjects.map((s) => [s.slug.toLowerCase(), s]));
       const seenInCsv = new Set();
       const skipDups = skipDuplicatesCb.checked;
       const rows = [];
+      const pendingCreateCanonicals = new Map();
 
       for (let i = 1; i < matrix.length; i++) {
         const cols = matrix[i];
@@ -556,8 +696,12 @@
         const qNoRaw = cell('exam_question_no');
         const examQuestionNo = qNoRaw ? Number(qNoRaw) : null;
         if (qNoRaw && (!Number.isInteger(examQuestionNo) || examQuestionNo < 1)) errs.push('Invalid exam_question_no');
-        const subj = subjBySlug.get(cell('subject_slug').toLowerCase());
-        if (!subj) errs.push(`Unknown subject_slug '${cell('subject_slug')}'`);
+        const rawSubjSlug = cell('subject_slug');
+        const resolvedSubj = resolveSubjectSafe(rawSubjSlug);
+        const subj = resolvedSubj.subject;
+        const autoCreateCanonical = resolvedSubj.needsCreate ? resolvedSubj.canonical : null;
+        if (!subj && !autoCreateCanonical) errs.push(`Unknown subject_slug '${rawSubjSlug}'`);
+        if (autoCreateCanonical) pendingCreateCanonicals.set(autoCreateCanonical.slug, autoCreateCanonical);
         const chapSlug = cell('chapter_slug');
         const chap = chapSlug && subj
           ? App.taxonomy.chapters.find((c) => c.subject_id === subj.id && c.slug.toLowerCase() === chapSlug.toLowerCase())
@@ -600,7 +744,8 @@
 
         const isSkippedDuplicate = Boolean(duplicateReason && skipDups);
         const payload = (errs.length === 0 && !isSkippedDuplicate) ? {
-          subject_id: subj.id,
+          subject_id: subj ? subj.id : null,
+          _autoCreateSubject: autoCreateCanonical || null,
           chapter_id: chap ? chap.id : (lesson ? lesson.chapter_id : null),
           lesson_id: lesson ? lesson.id : null,
           source_type: sourceType,
@@ -623,15 +768,55 @@
         } : null;
 
         if (payload) parsedValid.push(payload);
-        rows.push({ rowNum: i + 1, sourceType, exam, examYear, stem, errs, duplicateReason, isSkippedDuplicate });
+        rows.push({
+          rowNum: i + 1,
+          sourceType,
+          exam,
+          examYear,
+          stem,
+          errs,
+          duplicateReason,
+          isSkippedDuplicate,
+          autoCreateSubjectName: autoCreateCanonical ? autoCreateCanonical.name : '',
+        });
       }
 
-      const errorCount = rows.filter((r) => r.errs.length > 0).length;
+      const errorRows = rows.filter((r) => r.errs.length > 0);
+      const errorCount = errorRows.length;
       const dupSkippedCount = rows.filter((r) => r.isSkippedDuplicate).length;
       previewBox.appendChild(el('div', {
         class: `alert ${errorCount ? 'alert-warning' : 'alert-success'}`,
         text: `Validated ${rows.length} rows: ${parsedValid.length} ready to import${dupSkippedCount ? `, ${dupSkippedCount} duplicate(s) auto-skipped` : ''}, ${errorCount} with errors.`,
       }));
+
+      if (pendingCreateCanonicals.size > 0) {
+        const names = Array.from(pendingCreateCanonicals.values()).map((c) => c.name).join(', ');
+        previewBox.appendChild(el('div', {
+          class: 'alert alert-warning',
+          text: `Will auto-create ${pendingCreateCanonicals.size} missing NEET PG subject(s) in Supabase before importing: ${names}.`,
+        }));
+      }
+
+      if (errorCount > 0) {
+        const reasonCounts = new Map();
+        errorRows.forEach((r) => {
+          r.errs.forEach((msg) => reasonCounts.set(msg, (reasonCounts.get(msg) || 0) + 1));
+        });
+        const summary = Array.from(reasonCounts.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 8)
+          .map(([msg, count]) => `${msg} (${count})`)
+          .join(' · ');
+        previewBox.appendChild(el('div', {
+          class: 'alert alert-danger',
+          text: `Error breakdown: ${summary}`,
+        }));
+      }
+
+      // Show errored rows first so admins immediately see why any rows failed
+      const previewRows = errorCount > 0
+        ? [...errorRows.slice(0, 40), ...rows.filter((r) => r.errs.length === 0).slice(0, 15)]
+        : rows.slice(0, 40);
 
       const table = el('table', {}, [
         el('thead', {}, el('tr', {}, [
@@ -640,7 +825,7 @@
           el('th', { text: 'Stem' }),
           el('th', { text: 'Status' }),
         ])),
-        el('tbody', {}, rows.slice(0, 40).map((r) => el('tr', {}, [
+        el('tbody', {}, previewRows.map((r) => el('tr', {}, [
           el('td', { text: r.rowNum }),
           el('td', { text: `${r.sourceType}${r.exam ? ` · ${r.exam} ${r.examYear || ''}` : ''}` }),
           el('td', { class: 'stem-cell', text: r.stem.slice(0, 90) || '(empty)' }),
@@ -648,7 +833,9 @@
             ? el('span', { class: 'badge badge-danger', text: r.errs.join('; ') })
             : r.isSkippedDuplicate
               ? el('span', { class: 'badge badge-draft', text: `Skipped (${r.duplicateReason})` })
-              : el('span', { class: 'badge badge-live', text: 'Valid' })),
+              : r.autoCreateSubjectName
+                ? el('span', { class: 'badge badge-live', text: `Valid (+${r.autoCreateSubjectName})` })
+                : el('span', { class: 'badge badge-live', text: 'Valid' })),
         ]))),
       ]);
       previewBox.appendChild(el('div', { class: 'table-wrap' }, table));
@@ -658,7 +845,7 @@
 
     const dropzone = el('div', { class: 'dropzone' }, [
       el('div', { text: '📄 Drop a .csv file here or click to choose' }),
-      el('div', { class: 'muted xs', text: 'Uses the exact 19-column NEET PG Prep CSV schema' }),
+      el('div', { class: 'muted xs', text: 'Uses the exact 19-column NEET PG Prep CSV schema · v2.4 Subject Resolver Active' }),
     ]);
     dropzone.addEventListener('click', () => fileInput.click());
     dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('dragover'); });
@@ -698,10 +885,24 @@
       importBtn.disabled = true;
       try {
         const sb = App.ensureClient();
+        const ensuredBySlug = new Map();
+        for (const row of parsedValid) {
+          if (!row.subject_id && row._autoCreateSubject) {
+            const slug = row._autoCreateSubject.slug;
+            if (!ensuredBySlug.has(slug)) {
+              const created = await ensureSubjectSafe(row._autoCreateSubject);
+              ensuredBySlug.set(slug, created.id);
+            }
+          }
+        }
         const batchSize = 50;
         let inserted = 0;
         for (let i = 0; i < parsedValid.length; i += batchSize) {
-          const chunk = parsedValid.slice(i, i + batchSize).map((row) => ({ ...row, status: statusSelect.value }));
+          const chunk = parsedValid.slice(i, i + batchSize).map((row) => {
+            const { _autoCreateSubject, ...cleanRow } = row;
+            const resolvedSubjectId = cleanRow.subject_id || (_autoCreateSubject ? ensuredBySlug.get(_autoCreateSubject.slug) : null);
+            return { ...cleanRow, subject_id: resolvedSubjectId, status: statusSelect.value };
+          });
           let res = await sb.from('questions').insert(chunk);
           if (res.error && /chapter_id/i.test(res.error.message || '')) {
             res = await sb.from('questions').insert(chunk.map(({ chapter_id, ...rest }) => rest));
@@ -723,6 +924,7 @@
         el('label', { class: 'field', style: { flex: '1', minWidth: '220px' } }, [el('span', { text: 'Initial Status' }), statusSelect]),
         templateBtn,
       ]),
+      subjectSyncBanner,
       el('label', { class: 'checkbox-row' }, [
         skipDuplicatesCb,
         el('span', { text: 'Auto-skip duplicates (already in Question Bank or repeated in CSV)' }),
@@ -733,7 +935,7 @@
       previewBox,
     ]);
 
-    App.openModal('Bulk CSV Import — Questions', body, [
+    App.openModal('Bulk CSV Import — Questions (v2.4)', body, [
       el('button', { class: 'btn btn-outline', type: 'button', text: 'Close', onclick: App.closeModal }),
       importBtn,
     ]);
@@ -744,7 +946,7 @@
     App.clear(topbarActions);
     workspace.appendChild(el('div', { class: 'card muted', text: 'Loading subjects & questions...' }));
 
-    await App.loadTaxonomy();
+    await App.loadTaxonomy(true);
     await fetchQuestions();
     App.clear(workspace);
 
