@@ -886,6 +886,12 @@
     ]);
   }
 
+  function formatFlashcardCode(num) {
+    const n = Number(num);
+    if (!Number.isFinite(n) || n <= 0) return 'FC-PENDING';
+    return `FC-${String(Math.trunc(n)).padStart(4, '0')}`;
+  }
+
   App.sections.flashcards = async function renderFlashcardsSection(workspace, topbarActions) {
     App.clear(workspace);
     App.clear(topbarActions);
@@ -893,7 +899,7 @@
 
     await App.loadTaxonomy();
     const sb = App.ensureClient();
-    const { data, error } = await sb.from('flashcards').select('*').order('created_at', { ascending: false }).limit(400);
+    const { data, error } = await sb.from('flashcards').select('*').order('created_at', { ascending: false }).limit(600);
     if (error) throw error;
     const cards = data || [];
     const subjById = new Map(App.taxonomy.subjects.map((s) => [s.id, s]));
@@ -931,7 +937,8 @@
     function fillCardForm(card) {
       if (card) {
         editingId = card.id;
-        formTitle.textContent = 'Edit Flashcard';
+        const codeLabel = Number(card.flashcard_number) > 0 ? ` · ${formatFlashcardCode(card.flashcard_number)}` : '';
+        formTitle.textContent = `Edit Flashcard${codeLabel}`;
         if (card.subject_id) subjSel.value = card.subject_id;
         raritySel.value = RARITIES.includes((card.rarity || '').toLowerCase()) ? card.rarity.toLowerCase() : 'common';
         frontArea.value = card.front || '';
@@ -1016,25 +1023,44 @@
       ]),
     ]);
 
+    const fSearch = el('input', { type: 'search', placeholder: 'Search FC-0001, front, back, tag...' });
     const fRarity = el('select', {}, [el('option', { value: '', text: 'All Rarities' }), ...RARITIES.map((r) => el('option', { value: r, text: r.toUpperCase() }))]);
     const listWrap = el('div', { class: 'stack-sm' });
 
     function renderCardsTable() {
       App.clear(listWrap);
-      const filtered = fRarity.value ? cards.filter((c) => (c.rarity || '').toLowerCase() === fRarity.value) : cards;
+      const q = fSearch.value.trim().toLowerCase();
+      const filtered = cards.filter((c) => {
+        if (fRarity.value && (c.rarity || '').toLowerCase() !== fRarity.value) return false;
+        if (!q) return true;
+        const fcCode = Number(c.flashcard_number) > 0 ? formatFlashcardCode(c.flashcard_number).toLowerCase() : '';
+        const fcNum = c.flashcard_number != null ? String(c.flashcard_number) : '';
+        const subj = subjById.get(c.subject_id);
+        const tagsStr = Array.isArray(c.tags) ? c.tags.join(' ').toLowerCase() : '';
+        return fcCode.includes(q) ||
+          fcNum === q ||
+          (c.front || '').toLowerCase().includes(q) ||
+          (c.back || '').toLowerCase().includes(q) ||
+          (subj && subj.name.toLowerCase().includes(q)) ||
+          tagsStr.includes(q) ||
+          (c.id || '').toLowerCase().includes(q);
+      });
       if (!filtered.length) {
-        listWrap.appendChild(el('div', { class: 'muted', text: 'No flashcards yet.' }));
+        listWrap.appendChild(el('div', { class: 'muted', text: cards.length ? 'No flashcards match this filter.' : 'No flashcards yet.' }));
         return;
       }
       const table = el('table', {}, [
         el('thead', {}, el('tr', {}, [
+          el('th', { text: 'ID' }),
           el('th', { text: 'Front / Back' }),
           el('th', { text: 'Rarity' }),
           el('th', { text: 'Actions' }),
         ])),
         el('tbody', {}, filtered.map((c) => {
           const s = subjById.get(c.subject_id);
+          const fcCode = Number(c.flashcard_number) > 0 ? formatFlashcardCode(c.flashcard_number) : '—';
           return el('tr', {}, [
+            el('td', {}, el('span', { class: 'badge badge-neutral mono', text: fcCode, title: c.id })),
             el('td', { class: 'stem-cell' }, [
               el('strong', { text: (c.front || '').slice(0, 110) }),
               el('div', { class: 'muted xs', text: `${s ? s.name + ' · ' : ''}${(c.back || '').slice(0, 110)}` }),
@@ -1061,11 +1087,15 @@
       listWrap.appendChild(el('div', { class: 'table-wrap' }, table));
     }
     fRarity.addEventListener('change', renderCardsTable);
+    fSearch.addEventListener('input', renderCardsTable);
 
     const listCard = el('div', { class: 'card stack-md' }, [
-      el('div', { class: 'row-between' }, [
+      el('div', { class: 'row-between', style: { gap: '10px', flexWrap: 'wrap' } }, [
         el('h3', { class: 'card-title', text: `Flashcards (${cards.length})` }),
-        el('div', { style: { minWidth: '160px' } }, fRarity),
+        el('div', { class: 'row', style: { flex: '1', justifyContent: 'flex-end', minWidth: '240px' } }, [
+          el('div', { style: { flex: '1', maxWidth: '240px' } }, fSearch),
+          el('div', { style: { minWidth: '140px' } }, fRarity),
+        ]),
       ]),
       listWrap,
     ]);
