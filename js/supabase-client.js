@@ -499,4 +499,200 @@
     localStorage.setItem(THEME_KEY, next);
     App.applySavedTheme();
   };
+
+  function coerceComingSoonFlag(raw, fallback = true) {
+    if (raw === null || raw === undefined) return fallback;
+    if (typeof raw === 'boolean') return raw;
+    if (typeof raw === 'number') return raw !== 0;
+    const s = String(raw).trim().replace(/^"+|"+$/g, '').toLowerCase();
+    if (['0', '0.0', 'false', 'f', 'no', 'n', 'off', 'live'].includes(s)) return false;
+    if (['1', '1.0', 'true', 't', 'yes', 'y', 'on', 'coming_soon'].includes(s)) return true;
+    return fallback;
+  }
+
+  App.buildFeatureRolloutCard = function (options = {}) {
+    const el = (...a) => App.el(...a);
+    let state = {
+      loading: true,
+      saving: false,
+      learnComingSoon: true,
+      revisionComingSoon: true,
+      schemaWarning: '',
+    };
+
+    const card = el('div', {
+      class: 'card stack-sm',
+      style: { borderLeft: '4px solid var(--primary)' },
+    });
+
+    async function fetchFlags() {
+      const sb = App.ensureClient();
+      state.loading = true;
+      state.schemaWarning = '';
+      render();
+      try {
+        const rpcRes = await sb.rpc('get_feature_flags');
+        if (!rpcRes.error && rpcRes.data) {
+          state.learnComingSoon = coerceComingSoonFlag(rpcRes.data.learn_coming_soon, true);
+          state.revisionComingSoon = coerceComingSoonFlag(rpcRes.data.revision_coming_soon, true);
+          state.loading = false;
+          render();
+          return;
+        }
+        // Fallback if SQL RPC hasn't been installed yet: inspect app_config directly
+        const cfgRes = await sb
+          .from('app_config')
+          .select('key, value')
+          .in('key', ['learn_tab_coming_soon', 'revision_tab_coming_soon']);
+        if (!cfgRes.error && Array.isArray(cfgRes.data)) {
+          const byKey = new Map(cfgRes.data.map((r) => [r.key, r.value]));
+          state.learnComingSoon = byKey.has('learn_tab_coming_soon')
+            ? coerceComingSoonFlag(byKey.get('learn_tab_coming_soon'), true)
+            : true;
+          state.revisionComingSoon = byKey.has('revision_tab_coming_soon')
+            ? coerceComingSoonFlag(byKey.get('revision_tab_coming_soon'), true)
+            : true;
+        }
+        if (rpcRes.error) {
+          state.schemaWarning =
+            'Run supabase/learn_revision_rollout_flags.sql in Supabase SQL Editor so the Android app can read Live/Coming Soon toggles.';
+        }
+      } catch (err) {
+        state.schemaWarning = err.message || 'Could not load rollout flags.';
+      } finally {
+        state.loading = false;
+        render();
+      }
+    }
+
+    async function saveFlags(nextLearnComingSoon, nextRevisionComingSoon, label) {
+      if (state.saving) return;
+      const sb = App.ensureClient();
+      state.saving = true;
+      render();
+      try {
+        const rpcRes = await sb.rpc('admin_set_learn_revision_flags', {
+          p_learn_coming_soon: nextLearnComingSoon,
+          p_revision_coming_soon: nextRevisionComingSoon,
+        });
+        if (rpcRes.error) {
+          throw rpcRes.error;
+        }
+        if (rpcRes.data) {
+          state.learnComingSoon = coerceComingSoonFlag(rpcRes.data.learn_coming_soon, nextLearnComingSoon);
+          state.revisionComingSoon = coerceComingSoonFlag(rpcRes.data.revision_coming_soon, nextRevisionComingSoon);
+        } else {
+          state.learnComingSoon = nextLearnComingSoon;
+          state.revisionComingSoon = nextRevisionComingSoon;
+        }
+        state.schemaWarning = '';
+        App.toast(`${label} Saved! Pull to refresh or switch tabs in the app to test.`, 'success');
+        if (typeof options.onChanged === 'function') {
+          options.onChanged({
+            learnComingSoon: state.learnComingSoon,
+            revisionComingSoon: state.revisionComingSoon,
+          });
+        }
+      } catch (err) {
+        const msg = err?.message || 'Could not update rollout flags.';
+        state.schemaWarning = /admin_set_learn_revision_flags|PGRST202/i.test(msg)
+          ? 'Run supabase/learn_revision_rollout_flags.sql in Supabase SQL Editor first to enable Admin Studio toggling.'
+          : msg;
+        App.toast(state.schemaWarning, 'error');
+      } finally {
+        state.saving = false;
+        render();
+      }
+    }
+
+    function buildTargetControl(title, emoji, isComingSoon, onSetComingSoon) {
+      return el('div', {
+        style: {
+          padding: '12px',
+          borderRadius: '10px',
+          border: '1px solid var(--border)',
+          background: 'var(--surface-alt)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '8px',
+        },
+      }, [
+        el('div', { class: 'row-between' }, [
+          el('strong', { text: `${emoji} ${title}`, style: { fontSize: '13px' } }),
+          el('span', {
+            class: `badge ${isComingSoon ? 'badge-warning' : 'badge-live'}`,
+            text: state.loading ? 'Loading...' : (isComingSoon ? 'Coming Soon' : 'Live in App'),
+          }),
+        ]),
+        el('div', { class: 'pill-group' }, [
+          el('button', {
+            type: 'button',
+            class: `pill-btn ${isComingSoon ? 'active' : ''}`,
+            disabled: state.loading || state.saving,
+            text: '🟡 Coming Soon',
+            onclick: () => onSetComingSoon(true),
+          }),
+          el('button', {
+            type: 'button',
+            class: `pill-btn ${!isComingSoon ? 'active' : ''}`,
+            disabled: state.loading || state.saving,
+            text: '🟢 Live (Test)',
+            onclick: () => onSetComingSoon(false),
+          }),
+        ]),
+      ]);
+    }
+
+    function render() {
+      App.clear(card);
+      card.appendChild(el('div', { class: 'row-between wrap gap-sm' }, [
+        el('div', {}, [
+          el('h3', { class: 'card-title', text: '🚀 App Visibility & Testing Toggle (Learn & Revision)' }),
+          el('div', {
+            class: 'muted xs',
+            text: 'Switch Learn & Revision between Coming Soon and Live anytime to test published lessons, roadmaps, notes, and day plans in the app.',
+          }),
+        ]),
+        el('div', { class: 'row gap-xs' }, [
+          el('button', {
+            type: 'button',
+            class: 'btn btn-primary btn-sm',
+            disabled: state.loading || state.saving,
+            text: state.saving ? 'Saving...' : '🟢 Make Both Live',
+            onclick: () => saveFlags(false, false, 'Learn & Revision are now LIVE.'),
+          }),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-outline btn-sm',
+            disabled: state.loading || state.saving,
+            text: '🟡 Both Coming Soon',
+            onclick: () => saveFlags(true, true, 'Learn & Revision set to Coming Soon.'),
+          }),
+        ]),
+      ]));
+
+      if (state.schemaWarning) {
+        card.appendChild(el('div', { class: 'alert alert-warning', text: state.schemaWarning }));
+      }
+
+      card.appendChild(el('div', { class: 'grid-2' }, [
+        buildTargetControl(
+          'Learn Tab (Roadmap & 7 Activities)',
+          '📚',
+          state.learnComingSoon,
+          (val) => saveFlags(val, state.revisionComingSoon, `Learn tab is now ${val ? 'Coming Soon' : 'LIVE'}.`)
+        ),
+        buildTargetControl(
+          'Revision Tab (Notes & Day Plans)',
+          '📝',
+          state.revisionComingSoon,
+          (val) => saveFlags(state.learnComingSoon, val, `Revision tab is now ${val ? 'Coming Soon' : 'LIVE'}.`)
+        ),
+      ]));
+    }
+
+    render();
+    fetchFlags();
+    return card;
+  };
 })();
