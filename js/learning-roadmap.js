@@ -179,6 +179,7 @@
     if (unitsRes.error || actsRes.error) {
       App.clear(workspace);
       const errMsg = unitsRes.error?.message || actsRes.error?.message || 'Unknown schema error';
+      workspace.appendChild(App.buildFeatureRolloutCard({ focus: 'learn' }));
       workspace.appendChild(el('div', {
         class: 'alert alert-danger',
         text: `Learning Roadmap tables not ready (${errMsg}). Run supabase/gamified_learning_roadmap.sql in Supabase SQL Editor first.`,
@@ -226,6 +227,9 @@
     }));
 
     App.clear(workspace);
+
+    // 0. App Visibility & Testing Toggle (Live vs Coming Soon)
+    workspace.appendChild(App.buildFeatureRolloutCard({ focus: 'learn' }));
 
     // 1. 19-Subject Strip Card
     const subjectSelect = el('select', {
