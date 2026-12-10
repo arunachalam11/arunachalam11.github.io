@@ -21,9 +21,32 @@
     totalFilteredCount: 0,
     verificationCounts: { all: null, unverified: null, verified: null },
     verificationSchemaMissing: false,
+    flashcardsCatalog: [],
+    flashcardsById: new Map(),
+    questionFlashcardsByQId: new Map(),
+    formLinkedFlashcardIds: [],
+    flashcardLinksSchemaMissing: false,
     filters: { sourceType: '', exam: '', year: '', subjectId: '', status: '', verified: 'all', sortBy: 'newest', search: '', tagSearch: '' },
     sticky: { sourceType: 'pyq', exam: 'upsc_cms', examYear: String(new Date().getFullYear()), examSession: '', subjectId: '', chapterId: '', lessonId: '', nextQNo: '' },
   };
+
+  function formatQuestionCode(num) {
+    const n = Number(num);
+    if (!Number.isFinite(n) || n <= 0) return 'Q-PENDING';
+    return `Q-${String(Math.trunc(n)).padStart(4, '0')}`;
+  }
+
+  function formatFlashcardCode(num) {
+    const n = Number(num);
+    if (!Number.isFinite(n) || n <= 0) return 'FC-PENDING';
+    return `FC-${String(Math.trunc(n)).padStart(4, '0')}`;
+  }
+
+  function isFlashcardLinksSchemaError(err) {
+    if (!err) return false;
+    const msg = `${err.code || ''} ${err.message || ''} ${err.details || ''}`;
+    return /question_flashcards|admin_set_question_flashcards|flashcard_number|42P01|PGRST205|PGRST204|42703/i.test(msg);
+  }
 
   const STATUS_PRIORITY = { live: 0, reviewed: 1, draft: 2, retired: 3 };
 
@@ -155,6 +178,106 @@
     }
   }
 
+  async function fetchFlashcardsCatalog() {
+    const sb = App.ensureClient();
+    try {
+      let res = await sb
+        .from('flashcards')
+        .select('id, flashcard_number, front, back, subject_id, rarity, image_url')
+        .order('flashcard_number', { ascending: true })
+        .limit(1000);
+      if (res.error && /flashcard_number|42703|PGRST204/i.test(`${res.error.code || ''} ${res.error.message || ''}`)) {
+        res = await sb
+          .from('flashcards')
+          .select('id, front, back, subject_id, rarity, image_url')
+          .order('created_at', { ascending: true })
+          .limit(1000);
+      }
+      if (res.error) return [];
+      const rows = res.data || [];
+      state.flashcardsCatalog = rows;
+      state.flashcardsById = new Map(rows.map((fc) => [fc.id, fc]));
+      return rows;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  async function fetchLinksForLoadedQuestions(questionIds) {
+    const ids = (questionIds || []).filter(Boolean);
+    if (!ids.length) {
+      state.questionFlashcardsByQId = new Map();
+      return;
+    }
+    const sb = App.ensureClient();
+    const map = new Map();
+    const chunkSize = 200;
+    try {
+      for (let i = 0; i < ids.length; i += chunkSize) {
+        const slice = ids.slice(i, i + chunkSize);
+        const { data, error } = await sb
+          .from('question_flashcards')
+          .select('question_id, flashcard_id, position')
+          .in('question_id', slice)
+          .order('position', { ascending: true });
+        if (error) {
+          if (isFlashcardLinksSchemaError(error)) {
+            state.flashcardLinksSchemaMissing = true;
+            state.questionFlashcardsByQId = new Map();
+            return;
+          }
+          return;
+        }
+        state.flashcardLinksSchemaMissing = false;
+        (data || []).forEach((row) => {
+          if (!map.has(row.question_id)) map.set(row.question_id, []);
+          map.get(row.question_id).push(row.flashcard_id);
+        });
+      }
+      state.questionFlashcardsByQId = map;
+    } catch (_) {
+      // Non-fatal
+    }
+  }
+
+  async function saveQuestionFlashcards(questionId, flashcardIds) {
+    if (!questionId) return;
+    const sb = App.ensureClient();
+    const cleanIds = Array.from(new Set((flashcardIds || []).filter(Boolean)));
+    const rpcRes = await sb.rpc('admin_set_question_flashcards', {
+      p_question_id: questionId,
+      p_flashcard_ids: cleanIds,
+    });
+    if (!rpcRes.error) {
+      state.flashcardLinksSchemaMissing = false;
+      state.questionFlashcardsByQId.set(questionId, cleanIds);
+      return;
+    }
+    if (!isFlashcardLinksSchemaError(rpcRes.error)) {
+      throw rpcRes.error;
+    }
+    // Fallback to direct table writes if RPC isn't found
+    const delRes = await sb.from('question_flashcards').delete().eq('question_id', questionId);
+    if (delRes.error) {
+      if (isFlashcardLinksSchemaError(delRes.error)) {
+        state.flashcardLinksSchemaMissing = true;
+        throw new Error('Run supabase/question_flashcard_ids_and_duel_links.sql in Supabase SQL Editor to attach flashcards to questions.');
+      }
+      throw delRes.error;
+    }
+    if (cleanIds.length > 0) {
+      const rows = cleanIds.map((fid, idx) => ({
+        question_id: questionId,
+        flashcard_id: fid,
+        position: idx + 1,
+      }));
+      const insRes = await sb.from('question_flashcards').insert(rows);
+      if (insRes.error) throw insRes.error;
+    }
+    state.flashcardLinksSchemaMissing = false;
+    state.questionFlashcardsByQId.set(questionId, cleanIds);
+  }
+
   async function fetchQuestions() {
     const sb = App.ensureClient();
     const hasTagOrSearch = Boolean(state.filters.tagSearch || state.filters.search);
@@ -195,7 +318,10 @@
     if (res.error) throw res.error;
     state.questions = res.data || [];
     state.totalFilteredCount = typeof res.count === 'number' ? res.count : state.questions.length;
-    await fetchVerificationCounts();
+    await Promise.all([
+      fetchVerificationCounts(),
+      fetchLinksForLoadedQuestions(state.questions.map((q) => q.id)),
+    ]);
     return state.questions;
   }
 
@@ -1102,7 +1228,7 @@
     workspace.appendChild(el('div', { class: 'card muted', text: 'Loading subjects & questions...' }));
 
     await App.loadTaxonomy(true);
-    await fetchQuestions();
+    await Promise.all([fetchQuestions(), fetchFlashcardsCatalog()]);
     App.clear(workspace);
 
     const subjectById = new Map(App.taxonomy.subjects.map((s) => [s.id, s]));
@@ -1140,6 +1266,7 @@
 
     // ---------- LEFT: Fast Entry / Edit Form ----------
     const formTitle = el('h3', { class: 'card-title', text: 'Quick Add Question' });
+    const qCodeBadge = el('span', { class: 'badge badge-info mono hidden', text: '' });
     const sourceSel = el('select', {}, [
       el('option', { value: 'original', text: 'Original (Lesson)' }),
       el('option', { value: 'pyq', text: 'PYQ (Previous Year Paper)' }),
@@ -1277,6 +1404,271 @@
       buildOptionList(lessonSel, lessons, (l) => l.id, (l) => l.title, '— None —', '');
     });
 
+    // ---------- Revision Flashcards Picker (shown in Duel Review Explanations) ----------
+    const fcCountBadge = el('span', { class: 'badge badge-neutral', text: '0 linked' });
+    const linkedFcHost = el('div', { class: 'stack-xs' });
+    const fcSearchIn = el('input', {
+      type: 'search',
+      placeholder: 'Search flashcards by FC-0001 or keyword to attach...',
+    });
+    const fcResultsHost = el('div', { class: 'stack-xs' });
+
+    function renderLinkedFlashcards() {
+      App.clear(linkedFcHost);
+      const ids = state.formLinkedFlashcardIds;
+      fcCountBadge.textContent = `${ids.length} linked`;
+      if (!ids.length) {
+        linkedFcHost.appendChild(el('div', {
+          class: 'muted xs',
+          text: 'No revision flashcards attached yet. Search below or quick-create a flashcard to show inside Duel question explanations.',
+        }));
+        return;
+      }
+      ids.forEach((fid, idx) => {
+        const fc = state.flashcardsById.get(fid);
+        const code = fc && Number(fc.flashcard_number) > 0 ? formatFlashcardCode(fc.flashcard_number) : 'FC';
+        const subjName = fc && fc.subject_id && subjectById.get(fc.subject_id) ? subjectById.get(fc.subject_id).name : '';
+        linkedFcHost.appendChild(el('div', {
+          class: 'row-between',
+          style: {
+            padding: '8px 10px',
+            borderRadius: '10px',
+            border: '1px solid var(--border-color, rgba(148,163,184,0.3))',
+            gap: '8px',
+          },
+        }, [
+          el('div', { style: { flex: '1', minWidth: '0' } }, [
+            el('div', { class: 'row', style: { gap: '6px', alignItems: 'center' } }, [
+              el('span', { class: 'badge badge-info mono', text: code }),
+              subjName ? el('span', { class: 'muted xs', text: subjName }) : null,
+            ]),
+            el('div', {
+              class: 'xs',
+              style: { marginTop: '4px', fontWeight: '600' },
+              text: fc ? (fc.front || '').slice(0, 95) : fid,
+            }),
+          ]),
+          el('div', { class: 'row', style: { gap: '4px' } }, [
+            el('button', {
+              type: 'button',
+              class: 'btn btn-ghost btn-sm',
+              text: '↑',
+              disabled: idx === 0,
+              title: 'Move up',
+              onclick: () => {
+                if (idx <= 0) return;
+                const copy = [...state.formLinkedFlashcardIds];
+                [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
+                state.formLinkedFlashcardIds = copy;
+                renderLinkedFlashcards();
+              },
+            }),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-ghost btn-sm',
+              text: '↓',
+              disabled: idx === ids.length - 1,
+              title: 'Move down',
+              onclick: () => {
+                if (idx >= ids.length - 1) return;
+                const copy = [...state.formLinkedFlashcardIds];
+                [copy[idx], copy[idx + 1]] = [copy[idx + 1], copy[idx]];
+                state.formLinkedFlashcardIds = copy;
+                renderLinkedFlashcards();
+              },
+            }),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-danger-soft btn-sm',
+              text: '✕',
+              title: 'Unlink flashcard',
+              onclick: () => {
+                state.formLinkedFlashcardIds = state.formLinkedFlashcardIds.filter((x) => x !== fid);
+                renderLinkedFlashcards();
+                renderFcPickerResults();
+              },
+            }),
+          ]),
+        ]));
+      });
+    }
+
+    function renderFcPickerResults() {
+      App.clear(fcResultsHost);
+      const q = fcSearchIn.value.trim().toLowerCase();
+      const linkedSet = new Set(state.formLinkedFlashcardIds);
+      const selectedSubjId = subjectSel.value;
+
+      const available = state.flashcardsCatalog.filter((fc) => !linkedSet.has(fc.id));
+      let matches = available;
+      if (q) {
+        matches = available.filter((fc) => {
+          const code = Number(fc.flashcard_number) > 0 ? formatFlashcardCode(fc.flashcard_number).toLowerCase() : '';
+          const numStr = fc.flashcard_number != null ? String(fc.flashcard_number) : '';
+          return code.includes(q) ||
+            numStr === q ||
+            (fc.front || '').toLowerCase().includes(q) ||
+            (fc.back || '').toLowerCase().includes(q) ||
+            (fc.id || '').toLowerCase().includes(q);
+        });
+      } else if (selectedSubjId) {
+        // Show cards from same subject first when search box is empty
+        matches = [
+          ...available.filter((fc) => fc.subject_id === selectedSubjId),
+          ...available.filter((fc) => fc.subject_id !== selectedSubjId),
+        ];
+      }
+
+      const shown = matches.slice(0, 6);
+      if (!shown.length) {
+        if (q || state.flashcardsCatalog.length === 0) {
+          fcResultsHost.appendChild(el('div', {
+            class: 'muted xs',
+            text: state.flashcardsCatalog.length === 0
+              ? 'No flashcards exist yet. Click "+ Quick Create" above to add one.'
+              : 'No matching flashcards found.',
+          }));
+        }
+        return;
+      }
+
+      shown.forEach((fc) => {
+        const code = Number(fc.flashcard_number) > 0 ? formatFlashcardCode(fc.flashcard_number) : 'FC';
+        const subj = fc.subject_id ? subjectById.get(fc.subject_id) : null;
+        fcResultsHost.appendChild(el('div', {
+          class: 'row-between',
+          style: {
+            padding: '6px 10px',
+            borderRadius: '8px',
+            background: 'rgba(148,163,184,0.08)',
+            gap: '8px',
+          },
+        }, [
+          el('div', { style: { flex: '1', minWidth: '0' } }, [
+            el('div', { class: 'xs' }, [
+              el('strong', { class: 'mono', text: `${code} ` }),
+              subj ? el('span', { class: 'muted', text: `· ${subj.name} ` }) : null,
+              el('span', { text: (fc.front || '').slice(0, 80) }),
+            ]),
+          ]),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-outline btn-sm',
+            text: '+ Attach',
+            onclick: () => {
+              if (!state.formLinkedFlashcardIds.includes(fc.id)) {
+                state.formLinkedFlashcardIds = [...state.formLinkedFlashcardIds, fc.id];
+                renderLinkedFlashcards();
+                renderFcPickerResults();
+              }
+            },
+          }),
+        ]));
+      });
+    }
+
+    fcSearchIn.addEventListener('input', renderFcPickerResults);
+    subjectSel.addEventListener('change', renderFcPickerResults);
+
+    function openQuickCreateFlashcardModal() {
+      const mSubjSel = el('select');
+      buildOptionList(mSubjSel, App.taxonomy.subjects, (s) => s.id, (s) => `${s.icon || '📘'} ${s.name}`, null, subjectSel.value);
+      const mRaritySel = el('select', {}, ['common', 'rare', 'epic', 'legendary'].map((r) =>
+        el('option', { value: r, text: r.toUpperCase() })
+      ));
+      const mFrontIn = el('textarea', { placeholder: 'Front question / recall trigger...' });
+      const mBackIn = el('textarea', { placeholder: 'Back high-yield answer...' });
+      const mImgIn = el('input', { type: 'url', placeholder: 'https://... (optional)' });
+
+      const createBtn = el('button', {
+        type: 'button',
+        class: 'btn btn-primary',
+        text: 'Create & Attach',
+        onclick: async () => {
+          if (!mSubjSel.value) return App.toast('Subject is required.', 'error');
+          if (!mFrontIn.value.trim() || !mBackIn.value.trim()) {
+            return App.toast('Front and Back are required.', 'error');
+          }
+          createBtn.disabled = true;
+          createBtn.textContent = 'Creating...';
+          try {
+            const sb = App.ensureClient();
+            const payload = {
+              subject_id: mSubjSel.value,
+              chapter_id: null,
+              front: mFrontIn.value.trim(),
+              back: mBackIn.value.trim(),
+              rarity: mRaritySel.value,
+              tags: [],
+              image_url: mImgIn.value.trim() || null,
+              is_published: true,
+            };
+            let res = await sb.from('flashcards').insert([payload]).select();
+            if (res.error && /is_published/i.test(res.error.message || '')) {
+              const { is_published, ...rest } = payload;
+              res = await sb.from('flashcards').insert([{ ...rest, published: is_published }]).select();
+            }
+            if (res.error) throw res.error;
+            const created = (res.data || [])[0];
+            if (created) {
+              state.flashcardsCatalog.push(created);
+              state.flashcardsById.set(created.id, created);
+              if (!state.formLinkedFlashcardIds.includes(created.id)) {
+                state.formLinkedFlashcardIds = [...state.formLinkedFlashcardIds, created.id];
+              }
+            }
+            App.closeModal();
+            renderLinkedFlashcards();
+            renderFcPickerResults();
+            const code = created && Number(created.flashcard_number) > 0 ? formatFlashcardCode(created.flashcard_number) : 'Flashcard';
+            App.toast(`${code} created & attached to this question!`, 'success');
+          } catch (err) {
+            App.toast(err.message || 'Could not create flashcard.', 'error');
+            createBtn.disabled = false;
+            createBtn.textContent = 'Create & Attach';
+          }
+        },
+      });
+
+      App.openModal('Quick Create Revision Flashcard', el('div', { class: 'stack-sm' }, [
+        el('div', { class: 'grid-2' }, [
+          el('label', { class: 'field' }, [el('span', { text: 'Subject *' }), mSubjSel]),
+          el('label', { class: 'field' }, [el('span', { text: 'Rarity' }), mRaritySel]),
+        ]),
+        el('label', { class: 'field' }, [el('span', { text: 'Front *' }), mFrontIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Back *' }), mBackIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Image URL (optional)' }), mImgIn]),
+      ]), [
+        el('button', { type: 'button', class: 'btn btn-outline', text: 'Cancel', onclick: App.closeModal }),
+        createBtn,
+      ]);
+    }
+
+    const revisionFlashcardsBox = el('div', {
+      class: 'stack-sm',
+      style: {
+        padding: '12px',
+        borderRadius: '12px',
+        border: '1px dashed var(--border-color, rgba(148,163,184,0.45))',
+      },
+    }, [
+      el('div', { class: 'row-between', style: { gap: '8px', flexWrap: 'wrap' } }, [
+        el('div', { class: 'row', style: { gap: '8px', alignItems: 'center' } }, [
+          el('span', { style: { fontWeight: '600', fontSize: '13px' }, text: '🃏 Revision Flashcards (Duel Explanations)' }),
+          fcCountBadge,
+        ]),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-outline btn-sm',
+          text: '+ Quick Create',
+          onclick: openQuickCreateFlashcardModal,
+        }),
+      ]),
+      linkedFcHost,
+      fcSearchIn,
+      fcResultsHost,
+    ]);
+
     function fillForm(q) {
       buildOptionList(subjectSel, App.taxonomy.subjects, (s) => s.id, (s) => `${s.icon || '📘'} ${s.name}`, '— Select Subject —', q ? q.subject_id : state.sticky.subjectId);
       if (q) {
@@ -1284,7 +1676,14 @@
         state.editingVerifiedAt = q.verified_at || null;
         state.editingVerifiedBy = q.verified_by || null;
         formVerified = Boolean(q.is_verified);
-        formTitle.textContent = `Edit Question`;
+        formTitle.textContent = 'Edit Question';
+        if (Number(q.question_number) > 0) {
+          qCodeBadge.textContent = formatQuestionCode(q.question_number);
+          qCodeBadge.title = q.id;
+          qCodeBadge.classList.remove('hidden');
+        } else {
+          qCodeBadge.classList.add('hidden');
+        }
         sourceSel.value = q.source_type || 'original';
         examSel.value = q.exam || '';
         yearInput.value = q.exam_year || '';
@@ -1303,12 +1702,14 @@
         tagsInput.value = Array.isArray(q.tags) ? q.tags.join('; ') : '';
         refInput.value = q.reference || '';
         imgUrlInput.value = q.image_url || '';
+        state.formLinkedFlashcardIds = [...(state.questionFlashcardsByQId.get(q.id) || [])];
       } else {
         state.editingId = null;
         state.editingVerifiedAt = null;
         state.editingVerifiedBy = null;
         formVerified = false;
         formTitle.textContent = 'Quick Add Question';
+        qCodeBadge.classList.add('hidden');
         sourceSel.value = state.sticky.sourceType;
         examSel.value = state.sticky.exam;
         yearInput.value = state.sticky.examYear;
@@ -1327,9 +1728,12 @@
         tagsInput.value = '';
         refInput.value = '';
         imgUrlInput.value = '';
+        state.formLinkedFlashcardIds = [];
       }
       renderFormVerifySwitch();
       syncSourceVisibility();
+      renderLinkedFlashcards();
+      renderFcPickerResults();
     }
 
     async function handleSave(addAnother) {
@@ -1404,7 +1808,14 @@
             if (!proceed) return;
           }
         }
-        await saveQuestionPayload(payload, state.editingId);
+        const savedRow = await saveQuestionPayload(payload, state.editingId);
+        if (savedRow && savedRow.id && (state.editingId || state.formLinkedFlashcardIds.length > 0)) {
+          try {
+            await saveQuestionFlashcards(savedRow.id, state.formLinkedFlashcardIds);
+          } catch (linkErr) {
+            App.toast(linkErr.message || 'Question saved, but flashcard links could not be updated.', 'error');
+          }
+        }
         // Save sticky metadata for lightning-fast batch entry
         state.sticky = {
           sourceType,
@@ -1416,12 +1827,16 @@
           lessonId: lessonSel.value || '',
           nextQNo: examQuestionNo ? String(examQuestionNo + 1) : '',
         };
-        App.toast(state.editingId ? 'Question updated!' : 'Question saved!', 'success');
+        const savedCode = savedRow && Number(savedRow.question_number) > 0 ? ` (${formatQuestionCode(savedRow.question_number)})` : '';
+        App.toast(state.editingId ? `Question updated${savedCode}!` : `Question saved${savedCode}!`, 'success');
         await fetchQuestions();
         renderQuestionList();
         if (addAnother || !state.editingId) {
           fillForm(null);
           stemInput.focus();
+        } else if (savedRow && Number(savedRow.question_number) > 0) {
+          qCodeBadge.textContent = formatQuestionCode(savedRow.question_number);
+          qCodeBadge.classList.remove('hidden');
         }
       } catch (err) {
         App.toast(err.message || 'Could not save question.', 'error');
@@ -1436,7 +1851,10 @@
 
     const formCard = el('div', { class: 'card stack-md' }, [
       el('div', { class: 'row-between' }, [
-        formTitle,
+        el('div', { class: 'row', style: { gap: '8px', alignItems: 'center' } }, [
+          formTitle,
+          qCodeBadge,
+        ]),
         el('div', { class: 'row' }, [
           el('button', {
             type: 'button',
@@ -1485,6 +1903,7 @@
         el('label', { class: 'field', style: { minWidth: '160px' } }, [el('span', { text: 'Difficulty' }), diffSel]),
       ]),
       el('label', { class: 'field' }, [el('span', { text: 'Explanation *' }), explInput]),
+      revisionFlashcardsBox,
       el('div', { class: 'grid-2' }, [
         el('label', { class: 'field' }, [el('span', { text: 'Tags (semicolon or comma)' }), tagsInput]),
         el('label', { class: 'field' }, [el('span', { text: 'Reference' }), refInput]),
@@ -1549,7 +1968,7 @@
       el('option', { value: 'exam_qno', text: 'Sort: Exam Year & Q#' }),
     ]);
     fSort.value = state.filters.sortBy || 'newest';
-    const fSearch = el('input', { type: 'search', placeholder: 'Search stem, explanation, or tags...' });
+    const fSearch = el('input', { type: 'search', placeholder: 'Search Q-0012, stem, explanation, reference, or UUID...' });
     const fTagSearch = el('input', { type: 'search', placeholder: 'Filter by tag (e.g. high-yield, 1st-year, university-exam)...' });
     const verifyBarHost = el('div', { class: 'verify-filter-bar' });
     const schemaWarningHost = el('div');
@@ -1759,7 +2178,12 @@
           if (!allTagsMatched) return false;
         }
         if (!term) return true;
-        return (q.stem || '').toLowerCase().includes(term) ||
+        const qCode = Number(q.question_number) > 0 ? formatQuestionCode(q.question_number).toLowerCase() : '';
+        const qNum = q.question_number != null ? String(q.question_number) : '';
+        return qCode.includes(term) ||
+          qNum === term ||
+          (q.id || '').toLowerCase().includes(term) ||
+          (q.stem || '').toLowerCase().includes(term) ||
           (q.explanation || '').toLowerCase().includes(term) ||
           (q.reference || '').toLowerCase().includes(term) ||
           tagsArr.some((qt) => qt.includes(term));
@@ -1932,9 +2356,18 @@
           }
           renderRowVerifyCell();
 
+          const qCode = Number(q.question_number) > 0 ? formatQuestionCode(q.question_number) : null;
+          const linkedFcIds = state.questionFlashcardsByQId.get(q.id) || [];
+
           return el('tr', {}, [
             el('td', {}, cb),
             el('td', { class: 'stem-cell' }, [
+              el('div', { class: 'row', style: { gap: '6px', marginBottom: '4px', flexWrap: 'wrap' } }, [
+                qCode ? el('span', { class: 'badge badge-info mono', text: qCode, title: q.id }) : null,
+                linkedFcIds.length > 0
+                  ? el('span', { class: 'badge badge-live', text: `🃏 ${linkedFcIds.length} card${linkedFcIds.length > 1 ? 's' : ''}` })
+                  : null,
+              ]),
               el('div', { text: (q.stem || '').slice(0, 140) + ((q.stem || '').length > 140 ? '…' : '') }),
               el('div', { class: 'muted xs', style: { marginTop: '4px' }, text: meta }),
               tagBadgesNode,
