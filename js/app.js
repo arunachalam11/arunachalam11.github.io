@@ -3,10 +3,13 @@
 
   const SECTION_META = {
     questions: ['Questions & PYQs', 'Fast entry (Ctrl+Enter), image upload, 19-col CSV import & bulk publishing'],
+    roadmap: ['Learning Roadmap & 7-Activity Studio', '19 subjects, Units (Sequential Lock toggle), Chapters, Lessons & interactive activity builder'],
     revision: ['Revision Plans & Notes', '25 / 50 / 100 / 200-Day PDF + 10 Quick MCQs schedules & Subject Markdown notes'],
     flashcards: ['Flashcards', 'Spaced-repetition flashcards, image uploads & 6-col CSV import'],
     seasons: ['Seasons', 'Create/start/end ranked seasons and manage reward rules'],
-    economy: ['Economy & Locks', 'Configure app_config, chest_types, trophy_levels & unlockables'],
+    economy: ['Economy & Locks', 'Configure app_config, chest_types, trophy_levels, unlockables & subscription pricing'],
+    subscriptions: ['Subscriptions & Pricing', 'Set NEET PG Plus subscription prices (INR), durations, badges & active plans'],
+    promo_codes: ['Advertiser Promo Codes', 'Manage partner discount codes, Play Console offers, direct grants & conversion stats'],
     badges: ['Badges', 'Edit achievement thresholds, gem rewards, categories & visibility'],
     verifications: ['Student Verifications', 'Gemini OCR auto-validation, private ID inspection, Approve/Reject & Stage 1 unlock'],
     users: ['Users & Grants', 'Search students and grant gems, chests, or premium access'],
