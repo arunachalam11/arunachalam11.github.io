@@ -45,6 +45,7 @@
     ]);
 
     const bodyMount = el('div', { class: 'stack-lg' });
+    workspace.appendChild(App.buildFeatureRolloutCard({ focus: 'revision' }));
     workspace.appendChild(tabsBar);
     workspace.appendChild(bodyMount);
 
