@@ -850,16 +850,31 @@
       importBtn.disabled = true;
       try {
         const sb = App.ensureClient();
-        let res = await sb.from('flashcards').insert(validRows);
-        if (res.error && /is_published/i.test(res.error.message || '')) {
-          res = await sb.from('flashcards').insert(validRows.map(({ is_published, ...rest }) => ({ ...rest, published: is_published })));
+        const chunkSize = 200;
+        let usePublishedFallback = false;
+        for (let i = 0; i < validRows.length; i += chunkSize) {
+          const batch = validRows.slice(i, i + chunkSize);
+          const payload = usePublishedFallback
+            ? batch.map(({ is_published, ...rest }) => ({ ...rest, published: is_published }))
+            : batch;
+          let res = await sb.from('flashcards').insert(payload);
+          if (res.error && !usePublishedFallback && /is_published/i.test(res.error.message || '')) {
+            usePublishedFallback = true;
+            res = await sb.from('flashcards').insert(
+              batch.map(({ is_published, ...rest }) => ({ ...rest, published: is_published })),
+            );
+          }
+          if (res.error) throw res.error;
         }
-        if (res.error) throw res.error;
         App.closeModal();
         App.toast(`Imported ${validRows.length} flashcards!`, 'success');
         if (onImported) onImported();
       } catch (err) {
-        App.toast(err.message || 'Import failed.', 'error');
+        const msg = err && err.message ? err.message : 'Import failed.';
+        const friendly = /permission denied for sequence/i.test(msg)
+          ? `${msg} — Run the updated supabase/question_flashcard_ids_and_duel_links.sql in Supabase SQL Editor to grant sequence permissions.`
+          : msg;
+        App.toast(friendly, 'error');
         importBtn.disabled = false;
       }
     });
@@ -996,7 +1011,11 @@
           App.toast(editingId ? 'Flashcard updated!' : 'Flashcard created!', 'success');
           await renderFlashcardsSection(workspace, topbarActions);
         } catch (err) {
-          App.toast(err.message || 'Could not save flashcard.', 'error');
+          const msg = err && err.message ? err.message : 'Could not save flashcard.';
+          const friendly = /permission denied for sequence/i.test(msg)
+            ? `${msg} — Run the updated supabase/question_flashcard_ids_and_duel_links.sql in Supabase SQL Editor.`
+            : msg;
+          App.toast(friendly, 'error');
           saveBtn.disabled = false;
         }
       },
