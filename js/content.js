@@ -13,6 +13,51 @@
   ];
   const MAX_QUICK_MCQS = 10;
   const MAX_PDF_BYTES = 25 * 1024 * 1024;
+  const DAY_MCQ_CSV_HEADERS = ['stem', 'option_a', 'option_b', 'option_c', 'option_d', 'correct_option', 'explanation'];
+
+  function buildDayMcqSampleCsv() {
+    const rows = [
+      DAY_MCQ_CSV_HEADERS,
+      [
+        'Which enzyme deficiency causes classic galactosemia in neonates?',
+        'Galactokinase',
+        'Galactose-1-phosphate uridylyltransferase',
+        'UDP-galactose 4-epimerase',
+        'Aldolase B',
+        'B',
+        'GALT deficiency causes accumulation of galactose-1-phosphate leading to jaundice, hepatomegaly, cataracts, and E. coli sepsis.',
+      ],
+      [
+        'Auer rods on peripheral blood smear are characteristic of which leukemia?',
+        'Acute lymphoblastic leukemia',
+        'Chronic myeloid leukemia',
+        'Acute myeloid leukemia (M3/APL)',
+        'Chronic lymphocytic leukemia',
+        'C',
+        'Auer rods are azurophilic crystalline granules seen in myeloblasts and promyelocytes, especially in AML M3 with t(15;17).',
+      ],
+      [
+        'Drug of choice for anaphylactic shock in an adult patient is:',
+        'Intramuscular adrenaline (1:1000)',
+        'Intravenous hydrocortisone',
+        'Intravenous chlorpheniramine',
+        'Nebulized salbutamol',
+        'A',
+        'IM epinephrine (0.3-0.5 mg of 1:1000 into anterolateral thigh) is first-line life-saving therapy.',
+      ],
+    ];
+    return rows.map((r) => r.map(App.escapeCsvCell).join(',')).join('\r\n');
+  }
+
+  function normalizeCorrectOption(raw) {
+    const v = String(raw || '').trim().toUpperCase();
+    if (v === 'A' || v === 'B' || v === 'C' || v === 'D') return v;
+    if (v === '1') return 'A';
+    if (v === '2') return 'B';
+    if (v === '3') return 'C';
+    if (v === '4') return 'D';
+    return '';
+  }
 
   // ==================== REVISION PLANS & NOTES ====================
   let revisionActiveSubtab = 'plans';
@@ -138,6 +183,20 @@
       type: 'button',
       class: 'btn btn-outline btn-sm',
       text: '＋ Add MCQ',
+    });
+    const bulkCsvMcqBtn = el('button', {
+      type: 'button',
+      class: 'btn btn-outline btn-sm',
+      text: '📄 Bulk CSV Import',
+    });
+    const sampleCsvMcqBtn = el('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-sm',
+      text: '⬇️ Sample CSV',
+      onclick: () => {
+        App.downloadText('revision_day_mcqs_template.csv', buildDayMcqSampleCsv());
+        App.toast('Downloaded revision_day_mcqs_template.csv', 'success');
+      },
     });
     const mcqsListWrap = el('div', { class: 'stack-sm' });
 
@@ -292,6 +351,161 @@
       renderMcqCards();
     });
 
+    function openDayMcqCsvModal() {
+      let validRows = [];
+      const pasteArea = el('textarea', {
+        placeholder: 'stem,option_a,option_b,option_c,option_d,correct_option,explanation\n"Question stem...","Option A","Option B","Option C","Option D",B,"Short clinical explanation"',
+      });
+      const fileInput = el('input', { type: 'file', accept: '.csv,text/csv,text/plain', class: 'hidden' });
+      const modeSel = el('select', {}, [
+        el('option', { value: 'replace', text: `Replace current MCQs (max ${MAX_QUICK_MCQS})` }),
+        el('option', { value: 'append', text: `Append to current MCQs (max ${MAX_QUICK_MCQS} total)` }),
+      ]);
+      const preview = el('div', { class: 'stack-sm' });
+      const importBtn = el('button', {
+        type: 'button',
+        class: 'btn btn-primary',
+        text: 'Import & Save MCQs',
+        disabled: true,
+      });
+
+      function validateCsv(text) {
+        App.clear(preview);
+        validRows = [];
+        importBtn.disabled = true;
+        const matrix = App.parseCsvMatrix((text || '').trim());
+        if (matrix.length < 2) {
+          if ((text || '').trim()) {
+            preview.appendChild(el('div', {
+              class: 'alert alert-warning',
+              text: 'Include a header row and at least 1 MCQ row.',
+            }));
+          }
+          return;
+        }
+
+        const headers = matrix[0].map((h) => h.trim().toLowerCase().replace(/\s+/g, '_'));
+        const findCol = (...aliases) => aliases.map((a) => headers.indexOf(a)).find((idx) => idx >= 0) ?? -1;
+        const colMap = {
+          stem: findCol('stem', 'question', 'question_stem'),
+          option_a: findCol('option_a', 'a', 'opt_a'),
+          option_b: findCol('option_b', 'b', 'opt_b'),
+          option_c: findCol('option_c', 'c', 'opt_c'),
+          option_d: findCol('option_d', 'd', 'opt_d'),
+          correct_option: findCol('correct_option', 'correct', 'answer', 'correct_answer'),
+          explanation: findCol('explanation', 'exp', 'rationale'),
+        };
+
+        const missingCols = ['stem', 'option_a', 'option_b', 'option_c', 'option_d'].filter((k) => colMap[k] < 0);
+        if (missingCols.length) {
+          preview.appendChild(el('div', {
+            class: 'alert alert-danger',
+            text: `Missing required columns: ${missingCols.join(', ')}. Expected: ${DAY_MCQ_CSV_HEADERS.join(', ')}`,
+          }));
+          return;
+        }
+
+        const rowErrors = [];
+        for (let i = 1; i < matrix.length; i++) {
+          const cols = matrix[i];
+          if (!cols || cols.every((c) => !String(c || '').trim())) continue;
+          const cell = (k) => (colMap[k] >= 0 ? String(cols[colMap[k]] || '').trim() : '');
+          const stem = cell('stem');
+          const optionA = cell('option_a');
+          const optionB = cell('option_b');
+          const optionC = cell('option_c');
+          const optionD = cell('option_d');
+          const rawCorr = cell('correct_option');
+          const correctOption = rawCorr ? normalizeCorrectOption(rawCorr) : 'A';
+          const explanation = cell('explanation');
+
+          if (!stem || !optionA || !optionB || !optionC || !optionD) {
+            rowErrors.push(`Row ${i + 1}: stem and options A–D are all required.`);
+          } else if (!correctOption) {
+            rowErrors.push(`Row ${i + 1}: invalid correct_option "${rawCorr}" (use A, B, C, or D).`);
+          } else {
+            validRows.push({
+              stem,
+              option_a: optionA,
+              option_b: optionB,
+              option_c: optionC,
+              option_d: optionD,
+              correct_option: correctOption,
+              explanation,
+            });
+          }
+        }
+
+        const existingCount = modeSel.value === 'append'
+          ? mcqDrafts.filter((m) => m.stem.trim() || m.option_a.trim()).length
+          : 0;
+        const availableSlots = Math.max(0, MAX_QUICK_MCQS - existingCount);
+        const appliedCount = Math.min(validRows.length, availableSlots);
+        const trimmedCount = Math.max(0, validRows.length - appliedCount);
+
+        preview.appendChild(el('div', {
+          class: `alert ${rowErrors.length || trimmedCount ? 'alert-warning' : 'alert-success'}`,
+          text: `Ready: ${appliedCount} MCQ(s) will be imported` +
+            `${trimmedCount ? ` (${trimmedCount} extra skipped — max ${MAX_QUICK_MCQS} per day)` : ''}` +
+            `${rowErrors.length ? ` · ${rowErrors.length} invalid row(s)` : ''}.`,
+        }));
+        rowErrors.slice(0, 4).forEach((errText) => {
+          preview.appendChild(el('div', { class: 'muted xs', text: `• ${errText}` }));
+        });
+        importBtn.disabled = appliedCount === 0;
+      }
+
+      const dropzone = el('div', { class: 'dropzone' }, [
+        el('div', { text: `📄 Click or drop a Quick Revision MCQs .csv file (up to ${MAX_QUICK_MCQS} MCQs)` }),
+        el('div', { class: 'muted xs', text: `Columns: ${DAY_MCQ_CSV_HEADERS.join(', ')}` }),
+      ]);
+      dropzone.addEventListener('click', () => fileInput.click());
+      fileInput.addEventListener('change', () => {
+        const f = fileInput.files && fileInput.files[0];
+        if (f) f.text().then((t) => { pasteArea.value = t; validateCsv(t); });
+      });
+      pasteArea.addEventListener('input', () => validateCsv(pasteArea.value));
+      modeSel.addEventListener('change', () => validateCsv(pasteArea.value));
+
+      const tmplBtn = el('button', {
+        type: 'button',
+        class: 'btn btn-outline btn-sm',
+        text: '⬇️ Download Sample Template',
+        onclick: () => {
+          App.downloadText('revision_day_mcqs_template.csv', buildDayMcqSampleCsv());
+          App.toast('Downloaded revision_day_mcqs_template.csv', 'success');
+        },
+      });
+
+      importBtn.addEventListener('click', async () => {
+        if (!validRows.length) return;
+        const base = modeSel.value === 'append'
+          ? mcqDrafts.filter((m) => m.stem.trim() || m.option_a.trim())
+          : [];
+        mcqDrafts = base.concat(validRows).slice(0, MAX_QUICK_MCQS);
+        renderMcqCards();
+        App.closeModal();
+        await persistDayAndMcqs();
+      });
+
+      App.openModal(`Bulk CSV Import — Day ${selectedDayNumber} Quick MCQs`, el('div', { class: 'stack-md' }, [
+        el('div', { class: 'row-between' }, [
+          el('span', { class: 'muted xs', text: `Upload or paste up to ${MAX_QUICK_MCQS} MCQs` }),
+          tmplBtn,
+        ]),
+        el('label', { class: 'field' }, [el('span', { text: 'Import Mode' }), modeSel]),
+        fileInput,
+        dropzone,
+        pasteArea,
+        preview,
+      ]), [
+        el('button', { type: 'button', class: 'btn btn-outline', text: 'Close', onclick: App.closeModal }),
+        importBtn,
+      ]);
+    }
+
+    bulkCsvMcqBtn.addEventListener('click', openDayMcqCsvModal);
+
     async function loadSelectedDayIntoEditor() {
       const token = ++loadMcqToken;
       const planMap = daysMapByPlan.get(selectedPlanDays) || new Map();
@@ -332,83 +546,85 @@
       if (token === loadMcqToken) renderMcqCards();
     }
 
+    async function persistDayAndMcqs() {
+      if (isSavingDay || isUploadingPdf) return;
+      const cleanUrl = pdfUrlInput.value.trim();
+      if (cleanUrl && !App.isSafeHttpUrl(cleanUrl)) {
+        return App.toast('PDF URL must start with https:// or http://', 'error');
+      }
+
+      const nonBlankMcqs = mcqDrafts.filter((m) =>
+        m.stem.trim() || m.option_a.trim() || m.option_b.trim() || m.option_c.trim() || m.option_d.trim()
+      );
+      for (let i = 0; i < nonBlankMcqs.length; i++) {
+        const m = nonBlankMcqs[i];
+        if (!m.stem.trim() || !m.option_a.trim() || !m.option_b.trim() || !m.option_c.trim() || !m.option_d.trim()) {
+          return App.toast(`Question ${i + 1} requires a stem and all 4 options (A–D).`, 'error');
+        }
+      }
+
+      isSavingDay = true;
+      saveDayBtn.disabled = true;
+      saveDayBtn.textContent = 'Saving...';
+      try {
+        const dayPayload = {
+          plan_days: selectedPlanDays,
+          day_number: selectedDayNumber,
+          title: titleInput.value.trim() || `Day ${selectedDayNumber} Revision`,
+          subtitle: subtitleInput.value.trim() || null,
+          pdf_url: cleanUrl || null,
+          pdf_name: pdfNameInput.value.trim() || (cleanUrl ? `${selectedPlanDays}day_day${selectedDayNumber}.pdf` : null),
+          is_published: pubCb.checked,
+        };
+
+        const { data: savedDay, error: dayErr } = await sb
+          .from('revision_plan_days')
+          .upsert(dayPayload, { onConflict: 'plan_days,day_number' })
+          .select()
+          .single();
+        if (dayErr) throw dayErr;
+
+        const { error: delErr } = await sb.from('revision_day_mcqs').delete().eq('day_id', savedDay.id);
+        if (delErr) throw delErr;
+
+        const rowsToInsert = nonBlankMcqs.slice(0, MAX_QUICK_MCQS).map((m, idx) => ({
+          day_id: savedDay.id,
+          position: idx + 1,
+          stem: m.stem.trim(),
+          option_a: m.option_a.trim(),
+          option_b: m.option_b.trim(),
+          option_c: m.option_c.trim(),
+          option_d: m.option_d.trim(),
+          correct_option: ['A', 'B', 'C', 'D'].includes((m.correct_option || '').toUpperCase())
+            ? m.correct_option.toUpperCase()
+            : 'A',
+          explanation: (m.explanation || '').trim(),
+        }));
+
+        if (rowsToInsert.length > 0) {
+          const { error: insErr } = await sb.from('revision_day_mcqs').insert(rowsToInsert);
+          if (insErr) throw insErr;
+        }
+
+        daysMapByPlan.get(selectedPlanDays).set(selectedDayNumber, savedDay);
+        mcqCountByDayId.set(savedDay.id, rowsToInsert.length);
+        renderPlanButtons();
+        renderDayList();
+        App.toast(`Saved ${selectedPlanDays}-Day · Day ${selectedDayNumber} (${rowsToInsert.length} MCQs)!`, 'success');
+      } catch (err) {
+        App.toast(err.message || 'Could not save day.', 'error');
+      } finally {
+        isSavingDay = false;
+        saveDayBtn.disabled = false;
+        saveDayBtn.textContent = 'Save Day & MCQs';
+      }
+    }
+
     const saveDayBtn = el('button', {
       type: 'button',
       class: 'btn btn-primary btn-lg',
       text: 'Save Day & MCQs',
-      onclick: async () => {
-        if (isSavingDay || isUploadingPdf) return;
-        const cleanUrl = pdfUrlInput.value.trim();
-        if (cleanUrl && !App.isSafeHttpUrl(cleanUrl)) {
-          return App.toast('PDF URL must start with https:// or http://', 'error');
-        }
-
-        const nonBlankMcqs = mcqDrafts.filter((m) =>
-          m.stem.trim() || m.option_a.trim() || m.option_b.trim() || m.option_c.trim() || m.option_d.trim()
-        );
-        for (let i = 0; i < nonBlankMcqs.length; i++) {
-          const m = nonBlankMcqs[i];
-          if (!m.stem.trim() || !m.option_a.trim() || !m.option_b.trim() || !m.option_c.trim() || !m.option_d.trim()) {
-            return App.toast(`Question ${i + 1} requires a stem and all 4 options (A–D).`, 'error');
-          }
-        }
-
-        isSavingDay = true;
-        saveDayBtn.disabled = true;
-        saveDayBtn.textContent = 'Saving...';
-        try {
-          const dayPayload = {
-            plan_days: selectedPlanDays,
-            day_number: selectedDayNumber,
-            title: titleInput.value.trim() || `Day ${selectedDayNumber} Revision`,
-            subtitle: subtitleInput.value.trim() || null,
-            pdf_url: cleanUrl || null,
-            pdf_name: pdfNameInput.value.trim() || (cleanUrl ? `${selectedPlanDays}day_day${selectedDayNumber}.pdf` : null),
-            is_published: pubCb.checked,
-          };
-
-          const { data: savedDay, error: dayErr } = await sb
-            .from('revision_plan_days')
-            .upsert(dayPayload, { onConflict: 'plan_days,day_number' })
-            .select()
-            .single();
-          if (dayErr) throw dayErr;
-
-          const { error: delErr } = await sb.from('revision_day_mcqs').delete().eq('day_id', savedDay.id);
-          if (delErr) throw delErr;
-
-          const rowsToInsert = nonBlankMcqs.slice(0, MAX_QUICK_MCQS).map((m, idx) => ({
-            day_id: savedDay.id,
-            position: idx + 1,
-            stem: m.stem.trim(),
-            option_a: m.option_a.trim(),
-            option_b: m.option_b.trim(),
-            option_c: m.option_c.trim(),
-            option_d: m.option_d.trim(),
-            correct_option: ['A', 'B', 'C', 'D'].includes((m.correct_option || '').toUpperCase())
-              ? m.correct_option.toUpperCase()
-              : 'A',
-            explanation: (m.explanation || '').trim(),
-          }));
-
-          if (rowsToInsert.length > 0) {
-            const { error: insErr } = await sb.from('revision_day_mcqs').insert(rowsToInsert);
-            if (insErr) throw insErr;
-          }
-
-          daysMapByPlan.get(selectedPlanDays).set(selectedDayNumber, savedDay);
-          mcqCountByDayId.set(savedDay.id, rowsToInsert.length);
-          renderPlanButtons();
-          renderDayList();
-          App.toast(`Saved ${selectedPlanDays}-Day · Day ${selectedDayNumber} (${rowsToInsert.length} MCQs)!`, 'success');
-        } catch (err) {
-          App.toast(err.message || 'Could not save day.', 'error');
-        } finally {
-          isSavingDay = false;
-          saveDayBtn.disabled = false;
-          saveDayBtn.textContent = 'Save Day & MCQs';
-        }
-      },
+      onclick: persistDayAndMcqs,
     });
 
     function renderPlanButtons() {
@@ -524,7 +740,14 @@
         ]),
       ]),
       el('div', { class: 'stack-sm' }, [
-        el('div', { class: 'row-between' }, [mcqsHeaderCount, addMcqBtn]),
+        el('div', { class: 'row-between', style: { flexWrap: 'wrap', gap: '8px' } }, [
+          mcqsHeaderCount,
+          el('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } }, [
+            sampleCsvMcqBtn,
+            bulkCsvMcqBtn,
+            addMcqBtn,
+          ]),
+        ]),
         mcqsListWrap,
       ]),
     ]);
