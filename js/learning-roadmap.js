@@ -218,7 +218,34 @@
       },
     });
 
+    const syncChaptersBtn = el('button', {
+      type: 'button',
+      class: 'btn btn-primary',
+      text: '📚 Sync All 203 Chapters',
+      onclick: async () => {
+        try {
+          syncChaptersBtn.disabled = true;
+          syncAllBtn.disabled = true;
+          const res = await App.syncCanonicalChapters(null, (msg) => {
+            syncChaptersBtn.textContent = msg;
+          });
+          await renderRoadmapSection(workspace, topbarActions);
+          App.toast(
+            `Synced ${res.subjectsProcessed} subjects: +${res.unitsCreated} unit(s), +${res.chaptersCreated} chapter(s) created.`,
+            'success',
+          );
+        } catch (err) {
+          App.toast(err.message || 'Could not sync chapters.', 'error');
+        } finally {
+          syncChaptersBtn.disabled = false;
+          syncAllBtn.disabled = false;
+          syncChaptersBtn.textContent = '📚 Sync All 203 Chapters';
+        }
+      },
+    });
+
     topbarActions.appendChild(syncAllBtn);
+    topbarActions.appendChild(syncChaptersBtn);
     topbarActions.appendChild(el('button', {
       type: 'button',
       class: 'btn btn-outline',
@@ -261,8 +288,30 @@
               : 'This subject row is not in your subjects table yet. Click "Create Subject Row" to start authoring.',
           }),
         ]),
-        el('div', { class: 'row gap-sm' }, [
+        el('div', { class: 'row gap-sm wrap' }, [
           subjectSelect,
+          el('button', {
+            type: 'button',
+            class: 'btn btn-outline',
+            text: `↻ Sync ${activeCanonical.name} Chapters`,
+            onclick: async (ev) => {
+              const btn = ev.currentTarget;
+              try {
+                btn.disabled = true;
+                btn.textContent = 'Syncing...';
+                const res = await App.syncCanonicalChapters(activeCanonical.slug);
+                await renderRoadmapSection(workspace, topbarActions);
+                App.toast(
+                  `${activeCanonical.name}: +${res.chaptersCreated} chapter(s) added, ${res.chaptersUpdated} updated.`,
+                  'success',
+                );
+              } catch (err) {
+                App.toast(err.message || 'Failed to sync chapters.', 'error');
+              } finally {
+                btn.disabled = false;
+              }
+            },
+          }),
           !activeSubject ? el('button', {
             type: 'button',
             class: 'btn btn-primary',
@@ -286,13 +335,25 @@
 
     // Filter hierarchy for selected subject
     const subjUnits = units.filter((u) => u.subject_id === activeSubject.id);
-    if (selectedUnitId && !subjUnits.some((u) => u.id === selectedUnitId)) selectedUnitId = null;
-    if (!selectedUnitId && subjUnits.length > 0) selectedUnitId = subjUnits[0].id;
-
     const subjChapters = chapters.filter((c) => c.subject_id === activeSubject.id);
-    const unitChapters = selectedUnitId
-      ? subjChapters.filter((c) => c.unit_id === selectedUnitId)
-      : subjChapters.filter((c) => !c.unit_id);
+    const ungroupedChapters = subjChapters.filter((c) => !c.unit_id);
+
+    if (selectedUnitId && selectedUnitId !== '__ungrouped__' && !subjUnits.some((u) => u.id === selectedUnitId)) {
+      selectedUnitId = null;
+    }
+    if (selectedUnitId === '__ungrouped__' && ungroupedChapters.length === 0) {
+      selectedUnitId = null;
+    }
+    if (!selectedUnitId) {
+      if (subjUnits.length > 0) selectedUnitId = subjUnits[0].id;
+      else if (ungroupedChapters.length > 0) selectedUnitId = '__ungrouped__';
+    }
+
+    const unitChapters = selectedUnitId === '__ungrouped__'
+      ? ungroupedChapters
+      : selectedUnitId
+        ? subjChapters.filter((c) => c.unit_id === selectedUnitId)
+        : ungroupedChapters;
 
     if (selectedChapterId && !unitChapters.some((c) => c.id === selectedChapterId)) selectedChapterId = null;
     if (!selectedChapterId && unitChapters.length > 0) selectedChapterId = unitChapters[0].id;
@@ -317,9 +378,10 @@
           onclick: () => openUnitModal(activeSubject, null, subjUnits.length + 1, () => renderRoadmapSection(workspace, topbarActions)),
         }),
       ]),
-      subjUnits.length === 0
-        ? el('div', { class: 'muted xs', text: 'No units yet. Add Unit 1 to organize chapters and toggle Sequential Lock.' })
-        : el('div', { class: 'stack-xs' }, subjUnits.map((u) => {
+      (subjUnits.length === 0 && ungroupedChapters.length === 0)
+        ? el('div', { class: 'muted xs', text: 'No units yet. Add Unit 1 or click Sync Chapters above to populate the syllabus.' })
+        : el('div', { class: 'stack-xs' }, [
+            ...subjUnits.map((u) => {
             const active = u.id === selectedUnitId;
             return el('div', {
               class: `roadmap-node-card ${active ? 'active' : ''}`,
@@ -378,7 +440,23 @@
                 ]),
               ]),
             ]);
-          })),
+          }),
+          ungroupedChapters.length > 0 ? el('div', {
+            class: `roadmap-node-card ${selectedUnitId === '__ungrouped__' ? 'active' : ''}`,
+            onclick: () => {
+              selectedUnitId = '__ungrouped__';
+              selectedChapterId = null;
+              selectedLessonId = null;
+              editingActivityId = null;
+              renderRoadmapSection(workspace, topbarActions);
+            },
+          }, [
+            el('div', { class: 'row-between gap-sm' }, [
+              el('strong', { text: `Ungrouped Chapters (${ungroupedChapters.length})` }),
+              el('span', { class: 'badge badge-muted', text: 'Direct' }),
+            ]),
+          ]) : null,
+        ].filter(Boolean)),
     ]));
 
     // --- Column B: Chapters ---
@@ -389,7 +467,13 @@
           type: 'button',
           class: 'btn btn-primary btn-sm',
           text: '+ Add Chapter',
-          onclick: () => openChapterModal(activeSubject, selectedUnitId, null, unitChapters.length + 1, () => renderRoadmapSection(workspace, topbarActions)),
+          onclick: () => openChapterModal(
+            activeSubject,
+            selectedUnitId === '__ungrouped__' ? null : selectedUnitId,
+            null,
+            unitChapters.length + 1,
+            () => renderRoadmapSection(workspace, topbarActions),
+          ),
         }),
       ]),
       unitChapters.length === 0
