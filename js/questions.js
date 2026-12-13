@@ -976,8 +976,14 @@
         if (!subj && !autoCreateCanonical) errs.push(`Unknown subject_slug '${rawSubjSlug}'`);
         if (autoCreateCanonical) pendingCreateCanonicals.set(autoCreateCanonical.slug, autoCreateCanonical);
         const chapSlug = cell('chapter_slug');
+        const chapNorm = chapSlug ? App.slugify(chapSlug) : '';
+        const prefixedChapSlug = subj && chapSlug ? `${String(subj.slug || '').toLowerCase()}-${chapSlug.toLowerCase()}` : '';
         const chap = chapSlug && subj
-          ? App.taxonomy.chapters.find((c) => c.subject_id === subj.id && c.slug.toLowerCase() === chapSlug.toLowerCase())
+          ? App.taxonomy.chapters.find((c) => {
+              if (c.subject_id !== subj.id) return false;
+              const cs = String(c.slug || '').toLowerCase();
+              return cs === chapSlug.toLowerCase() || cs === prefixedChapSlug || App.slugify(c.name || '') === chapNorm;
+            })
           : null;
         if (chapSlug && !chap) errs.push(`Chapter '${chapSlug}' not found`);
         const lessonTitle = cell('lesson_title');
