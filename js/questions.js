@@ -42,6 +42,61 @@
     return `FC-${String(Math.trunc(n)).padStart(4, '0')}`;
   }
 
+  const PYQ_EXAM_PREFIX = { neet_pg: '01', inicet: '02', upsc_cms: '03' };
+
+  function normalizeExamKey(exam) {
+    const clean = String(exam || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[\s\-.]+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    if (clean === 'neetpg') return 'neet_pg';
+    if (clean === 'ini_cet') return 'inicet';
+    if (clean === 'upsccms' || clean === 'cms') return 'upsc_cms';
+    return clean;
+  }
+
+  function formatPyqCode(exam, examYear, examQuestionNo) {
+    const prefix = PYQ_EXAM_PREFIX[normalizeExamKey(exam)];
+    const yr = Number(examYear);
+    const qNo = Number(examQuestionNo);
+    if (
+      !prefix ||
+      !Number.isInteger(yr) || yr < 2000 || yr > 2099 ||
+      !Number.isInteger(qNo) || qNo < 1 || qNo > 9999
+    ) {
+      return null;
+    }
+    const yy = String(yr % 100).padStart(2, '0');
+    const qqqq = String(qNo).padStart(4, '0');
+    return `${prefix}${yy}${qqqq}`;
+  }
+
+  function getQuestionPyqCode(q) {
+    if (!q) return null;
+    const existing = String(q.pyq_code || '').trim();
+    if (/^[0-9]{8}$/.test(existing)) return existing;
+    const src = String(q.source_type || '').trim().toLowerCase();
+    const isPyq = src === 'pyq' || (!src && !q.lesson_id);
+    if (!isPyq) return null;
+    return formatPyqCode(q.exam, q.exam_year, q.exam_question_no);
+  }
+
+  function buildPyqUniquenessKey(q) {
+    if (!q) return '';
+    const src = String(q.source_type || '').trim().toLowerCase();
+    const isPyq = src === 'pyq' || (!src && !q.lesson_id);
+    if (!isPyq && !String(q.pyq_code || '').trim()) return '';
+    const code = getQuestionPyqCode(q);
+    if (!code) return '';
+    const normExam = normalizeExamKey(q.exam);
+    const isSinglePaper = normExam === 'neet_pg' || (!normExam && code.startsWith('01'));
+    if (isSinglePaper) return code;
+    const sess = String(q.exam_session || '').trim().toLowerCase();
+    return `${code}|${sess}`;
+  }
+
   function isFlashcardLinksSchemaError(err) {
     if (!err) return false;
     const msg = `${err.code || ''} ${err.message || ''} ${err.details || ''}`;
@@ -59,6 +114,9 @@
   }
 
   function buildDupKey(q, mode = 'stem_and_options') {
+    if (mode === 'pyq_paper_no') {
+      return buildPyqUniquenessKey(q);
+    }
     const stemNorm = normalizeDupText(q.stem);
     if (!stemNorm) return '';
     if (mode === 'stem_only') return stemNorm;
@@ -75,6 +133,9 @@
     const pa = STATUS_PRIORITY[a.status] ?? 4;
     const pb = STATUS_PRIORITY[b.status] ?? 4;
     if (pa !== pb) return pa - pb;
+    const va = a.is_verified ? 1 : 0;
+    const vb = b.is_verified ? 1 : 0;
+    if (va !== vb) return vb - va;
     const la = a.lesson_id ? 1 : 0;
     const lb = b.lesson_id ? 1 : 0;
     if (la !== lb) return lb - la;
@@ -95,11 +156,18 @@
     const pageSize = 1000;
     const all = [];
     for (let from = 0; ; from += pageSize) {
-      const { data, error } = await sb
+      let { data, error } = await sb
         .from('questions')
-        .select('id, stem, option_a, option_b, option_c, option_d, correct_option, explanation, status, source_type, exam, exam_year, exam_question_no, subject_id, chapter_id, lesson_id, image_url, created_at')
+        .select('id, question_number, pyq_code, stem, option_a, option_b, option_c, option_d, correct_option, explanation, status, source_type, exam, exam_year, exam_session, exam_question_no, subject_id, chapter_id, lesson_id, image_url, is_verified, created_at')
         .order('created_at', { ascending: true })
         .range(from, from + pageSize - 1);
+      if (error && /pyq_code|is_verified|42703|PGRST204/i.test(`${error.code || ''} ${error.message || ''}`)) {
+        ({ data, error } = await sb
+          .from('questions')
+          .select('id, question_number, stem, option_a, option_b, option_c, option_d, correct_option, explanation, status, source_type, exam, exam_year, exam_session, exam_question_no, subject_id, chapter_id, lesson_id, image_url, created_at')
+          .order('created_at', { ascending: true })
+          .range(from, from + pageSize - 1));
+      }
       if (error) throw error;
       const rows = data || [];
       all.push(...rows);
@@ -470,8 +538,8 @@
     ]);
   }
 
-  function openDuplicateCleanerModal(onCleaned) {
-    let matchMode = 'stem_and_options';
+  function openDuplicateCleanerModal(onCleaned, initialMode = 'stem_and_options') {
+    let matchMode = initialMode || 'stem_and_options';
     let includeRetired = false;
     let allQuestions = [];
     let groups = [];
@@ -479,9 +547,11 @@
 
     const subjectById = new Map(App.taxonomy.subjects.map((s) => [s.id, s]));
     const modeSelect = el('select', {}, [
+      el('option', { value: 'pyq_paper_no', text: 'Same Paper & Q# — 8-Digit PYQ Code (e.g. 01240220)' }),
       el('option', { value: 'stem_and_options', text: 'Exact Normalized Stem + Options (Safest)' }),
       el('option', { value: 'stem_only', text: 'Same Normalized Stem (Catches minor option edits)' }),
     ]);
+    modeSelect.value = matchMode;
     const retiredToggle = el('input', { type: 'checkbox', checked: false });
     const summaryBox = el('div', { class: 'stack-sm' });
     const groupsContainer = el('div', { class: 'stack-md' });
@@ -603,13 +673,19 @@
             el('label', { class: 'checkbox-row', style: { flex: '1', minWidth: '220px' } }, [
               toggleCb,
               el('div', { class: 'stack-xs' }, [
-                el('div', { class: 'row' }, [
+                el('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } }, [
                   el('span', { class: `badge ${isKeep ? 'badge-live' : 'badge-danger'}`, text: isKeep ? 'KEEP' : 'REMOVE' }),
+                  Number(item.question_number) > 0
+                    ? el('span', { class: 'badge badge-info mono', text: formatQuestionCode(item.question_number) })
+                    : null,
+                  getQuestionPyqCode(item)
+                    ? el('span', { class: 'badge badge-pyq mono', text: `PYQ ${getQuestionPyqCode(item)}` })
+                    : null,
                   el('span', { class: `badge badge-${item.status || 'draft'}`, text: item.status || 'draft' }),
                 ]),
                 el('div', { class: 'muted xs', text: formatMeta(item) }),
-                matchMode === 'stem_only'
-                  ? el('div', { class: 'muted xs', text: `A: ${item.option_a} | B: ${item.option_b} | C: ${item.option_c} | D: ${item.option_d}` })
+                (matchMode === 'stem_only' || matchMode === 'pyq_paper_no')
+                  ? el('div', { class: 'muted xs', text: `${(item.stem || '').slice(0, 90)} | A: ${item.option_a} | B: ${item.option_b}` })
                   : null,
               ]),
             ]),
@@ -869,6 +945,7 @@
   function openCsvImportModal(onImported) {
     let parsedValid = [];
     let existingSignatures = new Set();
+    let existingPyqKeys = new Set();
     let existingStemsLoaded = false;
 
     const statusSelect = el('select', {}, [
@@ -923,8 +1000,12 @@
 
     fetchAllQuestionsForDedup()
       .then((all) => {
+        const activeRows = all.filter((q) => q.status !== 'retired');
         existingSignatures = new Set(
-          all.filter((q) => q.status !== 'retired').map((q) => buildDupKey(q, 'stem_and_options')).filter(Boolean),
+          activeRows.map((q) => buildDupKey(q, 'stem_and_options')).filter(Boolean),
+        );
+        existingPyqKeys = new Set(
+          activeRows.map((q) => buildPyqUniquenessKey(q)).filter(Boolean),
         );
         existingStemsLoaded = true;
         if (pasteArea.value.trim()) validateCsv(pasteArea.value);
@@ -948,6 +1029,7 @@
       }
       const idx = Object.fromEntries(headers.map((h, i) => [h, i]));
       const seenInCsv = new Set();
+      const seenPyqInCsv = new Set();
       const skipDups = skipDuplicatesCb.checked;
       const rows = [];
       const pendingCreateCanonicals = new Map();
@@ -959,8 +1041,9 @@
         const errs = [];
         const sourceType = (cell('source_type') || 'original').toLowerCase();
         if (!['original', 'pyq', 'pyt'].includes(sourceType)) errs.push(`Invalid source_type '${sourceType}'`);
-        const exam = cell('exam').toLowerCase() || null;
-        if (exam && !['neet_pg', 'inicet', 'upsc_cms'].includes(exam)) errs.push(`Invalid exam '${exam}'`);
+        const rawExamCell = cell('exam');
+        const exam = normalizeExamKey(rawExamCell) || null;
+        if (exam && !['neet_pg', 'inicet', 'upsc_cms'].includes(exam)) errs.push(`Invalid exam '${rawExamCell}'`);
         if (sourceType === 'pyq' && !exam) errs.push('exam required for pyq');
         const yearRaw = cell('exam_year');
         const examYear = yearRaw ? Number(yearRaw) : null;
@@ -968,7 +1051,8 @@
         if (sourceType === 'pyq' && !examYear) errs.push('exam_year required for pyq');
         const qNoRaw = cell('exam_question_no');
         const examQuestionNo = qNoRaw ? Number(qNoRaw) : null;
-        if (qNoRaw && (!Number.isInteger(examQuestionNo) || examQuestionNo < 1)) errs.push('Invalid exam_question_no');
+        if (qNoRaw && (!Number.isInteger(examQuestionNo) || examQuestionNo < 1 || examQuestionNo > 9999)) errs.push('exam_question_no must be 1–9999');
+        if (sourceType === 'pyq' && !qNoRaw) errs.push('exam_question_no required for pyq');
         const rawSubjSlug = cell('subject_slug');
         const resolvedSubj = resolveSubjectSafe(rawSubjSlug);
         const subj = resolvedSubj.subject;
@@ -1010,18 +1094,42 @@
         if (![1, 2, 3].includes(difficulty)) errs.push('difficulty must be 1, 2, or 3');
         if (imageUrl && !App.isSafeHttpUrl(imageUrl)) errs.push('image_url must start with https://');
 
+        const pyqCode = sourceType === 'pyq' ? formatPyqCode(exam, examYear, examQuestionNo) : null;
+        const pyqUniqKey = sourceType === 'pyq'
+          ? buildPyqUniquenessKey({
+              source_type: sourceType,
+              exam,
+              exam_year: examYear,
+              exam_session: cell('exam_session') || null,
+              exam_question_no: examQuestionNo,
+              pyq_code: pyqCode,
+            })
+          : '';
         const sig = buildDupKey({ stem, option_a: optionA, option_b: optionB, option_c: optionC, option_d: optionD }, 'stem_and_options');
         let duplicateReason = '';
-        if (errs.length === 0 && sig) {
-          if (existingStemsLoaded && existingSignatures.has(sig)) {
-            duplicateReason = 'Already in Question Bank';
-          } else if (seenInCsv.has(sig)) {
-            duplicateReason = 'Duplicate in CSV';
+        if (errs.length === 0) {
+          if (pyqUniqKey) {
+            if (existingStemsLoaded && existingPyqKeys.has(pyqUniqKey)) {
+              duplicateReason = `PYQ ${pyqCode} already in Bank`;
+            } else if (seenPyqInCsv.has(pyqUniqKey)) {
+              duplicateReason = `Duplicate PYQ ${pyqCode} in CSV`;
+            }
+            seenPyqInCsv.add(pyqUniqKey);
           }
-          seenInCsv.add(sig);
+          if (!duplicateReason && sig) {
+            if (existingStemsLoaded && existingSignatures.has(sig)) {
+              duplicateReason = 'Already in Question Bank';
+            } else if (seenInCsv.has(sig)) {
+              duplicateReason = 'Duplicate in CSV';
+            }
+            seenInCsv.add(sig);
+          }
         }
 
         const isSkippedDuplicate = Boolean(duplicateReason && skipDups);
+        if (duplicateReason && !skipDups && /^PYQ /.test(duplicateReason)) {
+          errs.push(duplicateReason);
+        }
         const payload = (errs.length === 0 && !isSkippedDuplicate) ? {
           subject_id: subj ? subj.id : null,
           _autoCreateSubject: autoCreateCanonical || null,
@@ -1053,6 +1161,8 @@
           sourceType,
           exam,
           examYear,
+          examQuestionNo,
+          pyqCode,
           stem,
           errs,
           duplicateReason,
@@ -1107,7 +1217,10 @@
         ])),
         el('tbody', {}, previewRows.map((r) => el('tr', {}, [
           el('td', { text: r.rowNum }),
-          el('td', { text: `${r.sourceType}${r.exam ? ` · ${r.exam} ${r.examYear || ''}` : ''}` }),
+          el('td', {}, [
+            el('div', { text: `${r.sourceType}${r.exam ? ` · ${r.exam} ${r.examYear || ''}${r.examQuestionNo ? ` #${r.examQuestionNo}` : ''}` : ''}` }),
+            r.pyqCode ? el('span', { class: 'badge badge-pyq mono', text: `PYQ ${r.pyqCode}`, style: { marginTop: '4px' } }) : null,
+          ]),
           el('td', { class: 'stem-cell', text: r.stem.slice(0, 90) || '(empty)' }),
           el('td', {}, r.errs.length
             ? el('span', { class: 'badge badge-danger', text: r.errs.join('; ') })
@@ -1250,8 +1363,14 @@
     topbarActions.appendChild(el('button', {
       class: 'btn btn-outline',
       type: 'button',
+      text: '🧹 Deduplicate PYQs',
+      onclick: () => openDuplicateCleanerModal(refreshBankAfterClean, 'pyq_paper_no'),
+    }));
+    topbarActions.appendChild(el('button', {
+      class: 'btn btn-outline',
+      type: 'button',
       text: '🧹 Eliminate Duplicates',
-      onclick: () => openDuplicateCleanerModal(refreshBankAfterClean),
+      onclick: () => openDuplicateCleanerModal(refreshBankAfterClean, 'stem_and_options'),
     }));
     topbarActions.appendChild(el('button', {
       class: 'btn btn-outline',
@@ -1273,6 +1392,7 @@
     // ---------- LEFT: Fast Entry / Edit Form ----------
     const formTitle = el('h3', { class: 'card-title', text: 'Quick Add Question' });
     const qCodeBadge = el('span', { class: 'badge badge-info mono hidden', text: '' });
+    const pyqCodeBadge = el('span', { class: 'badge badge-pyq mono hidden', text: '' });
     const sourceSel = el('select', {}, [
       el('option', { value: 'original', text: 'Original (Lesson)' }),
       el('option', { value: 'pyq', text: 'PYQ (Previous Year Paper)' }),
@@ -1280,13 +1400,13 @@
     ]);
     const examSel = el('select', {}, [
       el('option', { value: '', text: '— Select Exam —' }),
-      el('option', { value: 'neet_pg', text: 'NEET PG' }),
-      el('option', { value: 'inicet', text: 'INI-CET' }),
-      el('option', { value: 'upsc_cms', text: 'UPSC CMS' }),
+      el('option', { value: 'neet_pg', text: 'NEET PG (01)' }),
+      el('option', { value: 'inicet', text: 'INI-CET (02)' }),
+      el('option', { value: 'upsc_cms', text: 'UPSC CMS (03)' }),
     ]);
-    const yearInput = el('input', { type: 'number', min: 2000, max: 2100, placeholder: '2025' });
+    const yearInput = el('input', { type: 'number', min: 2000, max: 2099, placeholder: '2025' });
     const sessionInput = el('input', { type: 'text', placeholder: 'Optional (e.g. Paper 1)' });
-    const qNoInput = el('input', { type: 'number', min: 1, placeholder: '1' });
+    const qNoInput = el('input', { type: 'number', min: 1, max: 9999, placeholder: '1' });
     const statusSel = el('select', {}, [
       el('option', { value: 'live', text: 'Live (visible immediately)' }),
       el('option', { value: 'draft', text: 'Draft' }),
@@ -1380,18 +1500,45 @@
       }
     });
 
-    const examMetaRow = el('div', { class: 'grid-4' }, [
-      el('label', { class: 'field' }, [el('span', { text: 'Exam' }), examSel]),
-      el('label', { class: 'field' }, [el('span', { text: 'Year' }), yearInput]),
-      el('label', { class: 'field' }, [el('span', { text: 'Question #' }), qNoInput]),
-      el('label', { class: 'field' }, [el('span', { text: 'Session (opt)' }), sessionInput]),
+    const pyqPreviewHint = el('div', { class: 'muted xs hidden' });
+    const examMetaRow = el('div', { class: 'stack-xs' }, [
+      el('div', { class: 'grid-4' }, [
+        el('label', { class: 'field' }, [el('span', { text: 'Exam' }), examSel]),
+        el('label', { class: 'field' }, [el('span', { text: 'Year' }), yearInput]),
+        el('label', { class: 'field' }, [el('span', { text: 'Question # (1–9999)' }), qNoInput]),
+        el('label', { class: 'field' }, [el('span', { text: 'Session (opt)' }), sessionInput]),
+      ]),
+      pyqPreviewHint,
     ]);
+
+    function updateLivePyqPreview() {
+      const isPyq = sourceSel.value === 'pyq';
+      const code = isPyq ? formatPyqCode(examSel.value, yearInput.value, qNoInput.value) : null;
+      if (code) {
+        pyqCodeBadge.textContent = `PYQ ${code}`;
+        pyqCodeBadge.classList.remove('hidden');
+        pyqPreviewHint.textContent = `Unique 8-digit PYQ code: ${code}`;
+        pyqPreviewHint.classList.remove('hidden');
+      } else if (isPyq) {
+        pyqCodeBadge.classList.add('hidden');
+        pyqPreviewHint.textContent = 'Select Exam, Year (2000–2099), and Question # (1–9999) to assign the unique 8-digit PYQ code.';
+        pyqPreviewHint.classList.remove('hidden');
+      } else {
+        pyqCodeBadge.classList.add('hidden');
+        pyqPreviewHint.classList.add('hidden');
+      }
+    }
 
     function syncSourceVisibility() {
       const isExam = sourceSel.value === 'pyq' || sourceSel.value === 'pyt';
       examMetaRow.classList.toggle('hidden', !isExam);
+      updateLivePyqPreview();
     }
     sourceSel.addEventListener('change', syncSourceVisibility);
+    [examSel, yearInput, qNoInput].forEach((node) => {
+      node.addEventListener('input', updateLivePyqPreview);
+      node.addEventListener('change', updateLivePyqPreview);
+    });
 
     function syncChapterAndLesson(selectedChap, selectedLesson) {
       const chaps = App.taxonomy.chapters.filter((c) => c.subject_id === subjectSel.value);
@@ -1691,7 +1838,7 @@
           qCodeBadge.classList.add('hidden');
         }
         sourceSel.value = q.source_type || 'original';
-        examSel.value = q.exam || '';
+        examSel.value = q.exam ? normalizeExamKey(q.exam) : '';
         yearInput.value = q.exam_year || '';
         sessionInput.value = q.exam_session || '';
         qNoInput.value = q.exam_question_no || '';
@@ -1745,15 +1892,18 @@
     async function handleSave(addAnother) {
       const sourceType = sourceSel.value;
       const subjectId = subjectSel.value;
-      const exam = examSel.value || null;
+      const exam = normalizeExamKey(examSel.value) || null;
       const examYear = yearInput.value ? Number(yearInput.value) : null;
       const examQuestionNo = qNoInput.value ? Number(qNoInput.value) : null;
       const stem = stemInput.value.trim();
       const explanation = explInput.value.trim();
 
       if (!subjectId) return App.toast('Please select a Subject.', 'error');
-      if (sourceType === 'pyq' && (!exam || !examYear)) {
-        return App.toast('PYQ questions require Exam and Year.', 'error');
+      if (sourceType === 'pyq' && (!exam || !examYear || !examQuestionNo)) {
+        return App.toast('PYQ questions require Exam, Year, and Question # (1–9999).', 'error');
+      }
+      if (examQuestionNo !== null && (!Number.isInteger(examQuestionNo) || examQuestionNo < 1 || examQuestionNo > 9999)) {
+        return App.toast('Question # must be an integer between 1 and 9999.', 'error');
       }
       if (!stem || !optA.value.trim() || !optB.value.trim() || !optC.value.trim() || !optD.value.trim()) {
         return App.toast('Stem and all 4 options (A–D) are required.', 'error');
@@ -1792,6 +1942,47 @@
       saveBtn.disabled = true;
       saveNextBtn.disabled = true;
       try {
+        if (sourceType === 'pyq' && exam && examYear && examQuestionNo && statusSel.value !== 'retired') {
+          const candidateCode = formatPyqCode(exam, examYear, examQuestionNo);
+          const candidateKey = buildPyqUniquenessKey({
+            source_type: sourceType,
+            exam,
+            exam_year: examYear,
+            exam_session: sessionInput.value.trim() || null,
+            exam_question_no: examQuestionNo,
+            pyq_code: candidateCode,
+          });
+          const localPyqDup = candidateKey
+            ? state.questions.find((q) => q.id !== state.editingId && q.status !== 'retired' && buildPyqUniquenessKey(q) === candidateKey)
+            : null;
+          if (localPyqDup) {
+            return App.toast(
+              `PYQ ${candidateCode} already exists (${formatQuestionCode(localPyqDup.question_number)}). Use Deduplicate PYQs or edit that question.`,
+              'error',
+            );
+          }
+          try {
+            const sb = App.ensureClient();
+            const { data: conflict } = await sb.rpc('admin_find_pyq_code_conflict', {
+              p_exam: exam,
+              p_exam_year: examYear,
+              p_exam_question_no: examQuestionNo,
+              p_exclude_id: state.editingId || null,
+            });
+            if (conflict && conflict.conflict) {
+              const sameSession = exam === 'neet_pg' ||
+                String(conflict.existing_session || '').trim().toLowerCase() === String(sessionInput.value || '').trim().toLowerCase();
+              if (sameSession) {
+                return App.toast(
+                  `PYQ ${conflict.pyq_code || candidateCode} already exists (${conflict.existing_question_code || conflict.existing_id}).`,
+                  'error',
+                );
+              }
+            }
+          } catch (_) {
+            // Fall through if RPC is not installed yet; Postgres unique index will enforce if present
+          }
+        }
         if (!state.editingId) {
           const stemNorm = normalizeDupText(stem);
           const localDup = state.questions.find((q) => q.status !== 'retired' && normalizeDupText(q.stem) === stemNorm);
@@ -1834,18 +2025,25 @@
           nextQNo: examQuestionNo ? String(examQuestionNo + 1) : '',
         };
         const savedCode = savedRow && Number(savedRow.question_number) > 0 ? ` (${formatQuestionCode(savedRow.question_number)})` : '';
-        App.toast(state.editingId ? `Question updated${savedCode}!` : `Question saved${savedCode}!`, 'success');
+        const savedPyq = savedRow && getQuestionPyqCode(savedRow) ? ` [PYQ ${getQuestionPyqCode(savedRow)}]` : '';
+        App.toast(state.editingId ? `Question updated${savedCode}${savedPyq}!` : `Question saved${savedCode}${savedPyq}!`, 'success');
         await fetchQuestions();
         renderQuestionList();
         if (addAnother || !state.editingId) {
           fillForm(null);
           stemInput.focus();
-        } else if (savedRow && Number(savedRow.question_number) > 0) {
-          qCodeBadge.textContent = formatQuestionCode(savedRow.question_number);
-          qCodeBadge.classList.remove('hidden');
+        } else {
+          if (savedRow && Number(savedRow.question_number) > 0) {
+            qCodeBadge.textContent = formatQuestionCode(savedRow.question_number);
+            qCodeBadge.classList.remove('hidden');
+          }
+          updateLivePyqPreview();
         }
       } catch (err) {
-        App.toast(err.message || 'Could not save question.', 'error');
+        const msg = /questions_pyq_code_active_uidx|pyq_code|23505/i.test(`${err.code || ''} ${err.message || ''}`)
+          ? 'Duplicate 8-digit PYQ code: a question with this Exam, Year & Q# already exists.'
+          : (err.message || 'Could not save question.');
+        App.toast(msg, 'error');
       } finally {
         saveBtn.disabled = false;
         saveNextBtn.disabled = false;
@@ -1860,6 +2058,7 @@
         el('div', { class: 'row', style: { gap: '8px', alignItems: 'center' } }, [
           formTitle,
           qCodeBadge,
+          pyqCodeBadge,
         ]),
         el('div', { class: 'row' }, [
           el('button', {
@@ -1974,7 +2173,7 @@
       el('option', { value: 'exam_qno', text: 'Sort: Exam Year & Q#' }),
     ]);
     fSort.value = state.filters.sortBy || 'newest';
-    const fSearch = el('input', { type: 'search', placeholder: 'Search Q-0012, stem, explanation, reference, or UUID...' });
+    const fSearch = el('input', { type: 'search', placeholder: 'Search PYQ 01240001, Q-0012, Q#, stem, or UUID...' });
     const fTagSearch = el('input', { type: 'search', placeholder: 'Filter by tag (e.g. high-yield, 1st-year, university-exam)...' });
     const verifyBarHost = el('div', { class: 'verify-filter-bar' });
     const schemaWarningHost = el('div');
@@ -2185,9 +2384,13 @@
         }
         if (!term) return true;
         const qCode = Number(q.question_number) > 0 ? formatQuestionCode(q.question_number).toLowerCase() : '';
+        const pyqCode = (getQuestionPyqCode(q) || '').toLowerCase();
         const qNum = q.question_number != null ? String(q.question_number) : '';
-        return qCode.includes(term) ||
+        const examQNo = q.exam_question_no != null ? String(q.exam_question_no) : '';
+        return (pyqCode && (`pyq ${pyqCode}`.includes(term) || pyqCode.includes(term))) ||
+          qCode.includes(term) ||
           qNum === term ||
+          examQNo === term ||
           (q.id || '').toLowerCase().includes(term) ||
           (q.stem || '').toLowerCase().includes(term) ||
           (q.explanation || '').toLowerCase().includes(term) ||
@@ -2363,6 +2566,7 @@
           renderRowVerifyCell();
 
           const qCode = Number(q.question_number) > 0 ? formatQuestionCode(q.question_number) : null;
+          const pyqCode = getQuestionPyqCode(q);
           const linkedFcIds = state.questionFlashcardsByQId.get(q.id) || [];
 
           return el('tr', {}, [
@@ -2370,6 +2574,7 @@
             el('td', { class: 'stem-cell' }, [
               el('div', { class: 'row', style: { gap: '6px', marginBottom: '4px', flexWrap: 'wrap' } }, [
                 qCode ? el('span', { class: 'badge badge-info mono', text: qCode, title: q.id }) : null,
+                pyqCode ? el('span', { class: 'badge badge-pyq mono', text: `PYQ ${pyqCode}`, title: 'Unique 8-digit PYQ code' }) : null,
                 linkedFcIds.length > 0
                   ? el('span', { class: 'badge badge-live', text: `🃏 ${linkedFcIds.length} card${linkedFcIds.length > 1 ? 's' : ''}` })
                   : null,
@@ -2415,12 +2620,20 @@
     const bankCard = el('div', { class: 'card stack-md' }, [
       el('div', { class: 'row-between' }, [
         el('h3', { class: 'card-title', text: 'Question Bank' }),
-        el('button', {
-          type: 'button',
-          class: 'btn btn-outline btn-sm',
-          text: '🧹 Find & Eliminate Duplicates',
-          onclick: () => openDuplicateCleanerModal(refreshBankAfterClean),
-        }),
+        el('div', { class: 'row' }, [
+          el('button', {
+            type: 'button',
+            class: 'btn btn-outline btn-sm',
+            text: '🧹 Deduplicate PYQs',
+            onclick: () => openDuplicateCleanerModal(refreshBankAfterClean, 'pyq_paper_no'),
+          }),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-outline btn-sm',
+            text: '🧹 Find & Eliminate Duplicates',
+            onclick: () => openDuplicateCleanerModal(refreshBankAfterClean, 'stem_and_options'),
+          }),
+        ]),
       ]),
       schemaWarningHost,
       verifyBarHost,
