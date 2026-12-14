@@ -424,6 +424,7 @@ input:focus, select:focus, textarea:focus {
 .badge-reviewed, .badge-info { background: var(--info-soft); color: var(--info); }
 .badge-retired, .badge-neutral { background: var(--surface-alt); color: var(--text-muted); border: 1px solid var(--border); }
 .badge-danger { background: var(--danger-soft); color: var(--danger); }
+.badge-pyq { background: var(--primary-soft); color: var(--primary); border: 1px solid rgba(15, 118, 110, 0.28); }
 
 .alert {
   padding: 12px 14px;
